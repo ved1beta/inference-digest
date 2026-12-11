@@ -1,0 +1,30 @@
+repos = [
+  { name = "vllm-project/vllm" },
+  { name = "sgl-project/sglang" },
+  { name = "NVIDIA/Megatron-LM" },
+  { name = "pytorch/pytorch", rule = "pytorch" },
+  { name = "triton-lang/triton" },
+  { name = "NVIDIA/TensorRT-LLM" },
+  { name = "ggml-org/llama.cpp" },
+  { name = "ai-dynamo/dynamo" },
+  { name = "LMCache/LMCache" },
+  { name = "kvcache-ai/Mooncake" },
+]
+[models]
+score = "deepseek-ai/DeepSeek-V4-Flash-0731"
+research = "zai-org/GLM-5.4"
+compare = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+[prices]  # USD per 1M tokens: [input, output]
+"deepseek-ai/DeepSeek-V4-Flash-0731" = [0.13, 0.26]
+"zai-org/GLM-5.4" = [1.40, 4.40]
+"deepseek-ai/DeepSeek-V4.1-Flash-1017" = [0.30, 1.20]
+[weights]
+impact = 0.4
+reach = 0.3
+lesson = 0.3
+[limits]
+day_usd = 4.0
+total_usd = 95.0
+entries = 10
+per_repo = 4
+min_score = 3.0
