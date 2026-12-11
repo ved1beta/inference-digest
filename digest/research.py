@@ -35,11 +35,12 @@ WRITE = """You write one entry of a daily digest for state-of-the-art LLM infere
 Evidence: a dossier (PR text, diff, discussion, linked issues) and web research notes. Use nothing else.
 
 Judgment fields, in your own words:
-- headline: what happened, one sentence under 16 words.
-- why_it_matters: one or two sentences.
-- lesson: what someone building an inference engine should take from this, one or two sentences, specific to the mechanism.
+Keep these short: the reader gives the whole page ten minutes. State the core point and leave the rest to the claim fields.
+- headline: what went wrong or what is new, one plain sentence under 14 words. Say the consequence, not the function name.
+- why_it_matters: at most 35 words. The symptom or gain, and who hits it.
+- lesson: at most 40 words. The one rule someone building an inference engine should take from this.
 
-Claim fields each need text (one to three sentences), source_url (exactly as shown in a SOURCE header, or from the notes) and quote (15 to 200 characters copied verbatim from that source). Claims whose quote is not found in the source are deleted, so copy exactly and never join separate passages. If the evidence does not say, set all three to null. Never guess.
+Claim fields each need text (one or two sentences, at most 45 words), source_url (exactly as shown in a SOURCE header, or from the notes) and quote (15 to 200 characters copied verbatim from that source). Claims whose quote is not found in the source are deleted, so copy exactly and never join separate passages. If the evidence does not say, set all three to null. Never guess.
 - what_changed, who_is_affected (models, hardware, configurations): always try.
 - For bugs: surfaced (who saw what symptom, and how), reporting_issue (the issue or discussion that reported it), root_cause, fix, regression_test, affected_versions. Null out the four fields for additions.
 - For additions and performance: idea (the algorithm in plain words), benchmarks (numbers as reported), tradeoffs, how_to_enable. Null out the six bug fields.

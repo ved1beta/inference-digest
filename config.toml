@@ -27,4 +27,5 @@ day_usd = 4.0
 total_usd = 95.0
 entries = 10
 per_repo = 4
+addition_slots = 3  # kept for additions and speedups that clear min_score
 min_score = 3.0

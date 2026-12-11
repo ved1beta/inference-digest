@@ -74,8 +74,18 @@ def select(prs: list[PR], scores: dict[str, Score], cfg: Config) -> list[Entry]:
         else:
             merged.append(Entry(rank=0, pr=p, score=scores[p.key], total=t))
     picked: list[Entry] = []
-    for e in merged:
-        if len(picked) < cfg.limits.entries and sum(x.pr.repo == e.pr.repo for x in picked) < cfg.limits.per_repo:
-            e.rank = len(picked) + 1
-            picked.append(e)
+
+    def take(candidates: list[Entry], upto: int) -> None:
+        for e in candidates:
+            if len(picked) >= upto:
+                return
+            if e not in picked and sum(x.pr.repo == e.pr.repo for x in picked) < cfg.limits.per_repo:
+                picked.append(e)
+
+    # Bugs outscore new work almost every day, so the best additions are seated first.
+    take([e for e in merged if e.score.kind in ("addition", "performance")], cfg.limits.addition_slots)
+    take(merged, cfg.limits.entries)
+    picked.sort(key=merged.index)
+    for rank, e in enumerate(picked, 1):
+        e.rank = rank
     return picked

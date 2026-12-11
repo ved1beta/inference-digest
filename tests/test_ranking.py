@@ -53,3 +53,12 @@ def test_budget_stop_keeps_partial_scores():
 def test_long_body_is_cut():
     f = FakeLLM(); score_prs([make_pr(body="x" * 50_000)], f, C)
     assert len(f.prompts[0]) < 12_000
+def mixed(bugs, adds, add_impact=3):
+    prs = [make_pr(repo=f"r/{i}", number=i) for i in range(bugs + adds)]
+    return prs, {p.key: make_score(kind="bug" if i < bugs else "addition", impact=5 if i < bugs else add_impact) for i, p in enumerate(prs)}
+def test_three_slots_go_to_additions():
+    e = select(*mixed(15, 5), C)
+    assert [x.score.kind for x in e] == ["bug"] * 7 + ["addition"] * 3 and [x.rank for x in e] == list(range(1, 11))
+def test_additions_below_bar_get_no_slot():
+    assert all(x.score.kind == "bug" for x in select(*mixed(15, 5, add_impact=0), C))
+def test_unused_addition_slots_go_to_bugs(): assert len(select(*mixed(15, 1), C)) == 10

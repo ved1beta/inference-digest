@@ -21,6 +21,7 @@ class Limits(BaseModel):
     total_usd: float
     entries: int
     per_repo: int
+    addition_slots: int
     min_score: float
 
 

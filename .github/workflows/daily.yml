@@ -1,0 +1,82 @@
+name: daily
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: Day to build, YYYY-MM-DD (default is yesterday, UTC)
+        required: false
+
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # Reads untrusted text and holds the model key, so it cannot write to the repo.
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --no-dev
+      - name: Build the day
+        env:
+          BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DAY: ${{ inputs.date }}
+        run: uv run --no-sync digest run "${DAY:-$(date -u -d yesterday +%F)}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: data
+          path: |
+            data/days/*.json
+            data/spend.json
+          retention-days: 7
+
+  # Can write to the repo, so it gets no model key and runs no model.
+  publish:
+    needs: generate
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --no-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: data
+          path: artifact
+      - name: Validate and commit
+        run: |
+          jq -e 'type == "object" and all(.[]; type == "number")' artifact/spend.json > /dev/null
+          cp artifact/spend.json data/spend.json
+          if [ -d artifact/days ]; then cp artifact/days/????-??-??.json data/days/; fi
+          uv run --no-sync digest site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/days data/spend.json
+          if ! git diff --cached --quiet; then
+            git commit -m "data: digest update"
+            git push
+          fi
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - id: deploy
+        uses: actions/deploy-pages@v4
