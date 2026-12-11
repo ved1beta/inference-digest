@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% import "macros.html" as m with context %}
+{% block title %}{{ e.research.headline if e.research else e.score.one_liner }}{% endblock %}
+{% block main %}
+<article class="single">
+{{ m.tagline(e) }}
+<h1>{{ e.research.headline if e.research else e.score.one_liner }}</h1>
+<p class="tags"><a href="{{ root }}d/{{ day.date }}.html">No. {{ e.rank }} on {{ day.date|nice }}</a></p>
+{{ m.banner(e) }}
+{% if e.research %}<p>{{ e.research.why_it_matters }}</p><p class="lesson"><b>Lesson.</b> {{ e.research.lesson }}</p>{% endif %}
+{{ m.body(e) }}
+</article>
+{% endblock %}

@@ -1,0 +1,29 @@
+{% macro tagline(e) %}
+<p class="tags"><span class="kind {{ e.score.kind }}">{{ kinds[e.score.kind] }}</span> <span>{{ e.pr.repo }}</span> <a href="{{ e.pr.url }}">#{{ e.pr.number }}</a>{% for n in e.related %} <a href="https://github.com/{{ e.pr.repo }}/pull/{{ n }}">#{{ n }}</a>{% endfor %}</p>
+{% endmacro %}
+
+{% macro banner(e) %}
+{% if e.reverted_by %}<p class="notice"><a href="{{ e.reverted_by }}">Reverted</a> after it merged.</p>{% endif %}
+{% endmacro %}
+
+{% macro body(e) %}
+{% if e.research %}
+<dl>
+{% for label, c in fields(e) %}
+<dt>{{ label }}</dt>
+<dd>{% if c.text %}{{ c.text }} <a class="src" href="{{ c.source_url }}" title="{{ c.quote }}">source</a>{% else %}<span class="none">not stated</span>{% endif %}</dd>
+{% endfor %}
+{% if e.score.kind != "bug" %}
+<dt>Paper</dt>
+<dd>{% if e.research.paper %}<a href="{{ e.research.paper.url }}">{{ e.research.paper.title }}</a> ({{ e.research.paper.provenance }}){% else %}<span class="none">not stated</span>{% endif %}</dd>
+{% elif e.research.paper %}
+<dt>Paper</dt><dd><a href="{{ e.research.paper.url }}">{{ e.research.paper.title }}</a> ({{ e.research.paper.provenance }})</dd>
+{% endif %}
+<dt>Why it ranked</dt>
+<dd>Score {{ "%.1f"|format(e.total) }} of 5. Impact {{ e.score.impact }}: {{ e.score.impact_why }} Reach {{ e.score.reach }}: {{ e.score.reach_why }} Lesson {{ e.score.lesson }}: {{ e.score.lesson_why }}</dd>
+<dt>Confidence</dt><dd>{{ e.confidence }}</dd>
+</dl>
+{% else %}
+<p class="none">Not researched. See the <a href="{{ e.pr.url }}">pull request</a>.</p>
+{% endif %}
+{% endmacro %}

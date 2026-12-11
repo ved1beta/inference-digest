@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="The merged pull requests LLM inference engineers should know about, every day.">
+<title>{% block title %}Inference Digest{% endblock %}</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="{{ root }}static/style.css">
+<script src="{{ root }}static/app.js" defer></script>
+</head>
+<body data-root="{{ root }}">
+<header><a class="brand" href="{{ root }}index.html">Inference Digest</a><a href="{{ root }}search.html">Search</a></header>
+<main>{% block main %}{% endblock %}</main>
+<footer>Summaries are written by AI models from public pull requests, and can be wrong. Each sourced fact links to where it came from.</footer>
+</body>
+</html>

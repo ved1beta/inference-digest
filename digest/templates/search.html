@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Search · Inference Digest{% endblock %}
+{% block main %}
+<h1>Search</h1>
+<input id="q" type="search" placeholder="KV cache, speculative decoding, vLLM…" aria-label="Search all pull requests" autofocus>
+<p id="status" role="status"></p>
+<ul id="results"></ul>
+<noscript><p>Search needs JavaScript.</p></noscript>
+{% endblock %}

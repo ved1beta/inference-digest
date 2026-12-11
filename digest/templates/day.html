@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% import "macros.html" as m with context %}
+{% block title %}{% if day %}{{ day.date|nice }} · {% endif %}Inference Digest{% endblock %}
+{% block main %}
+{% if not day %}<h1>No digest yet</h1>{% else %}
+<h1>{{ day.date|nice }}</h1>
+<nav class="days">{% if prev %}<a href="{{ root }}d/{{ prev }}.html">← {{ prev|nice }}</a>{% endif %} {% if next %}<a href="{{ root }}d/{{ next }}.html">{{ next|nice }} →</a>{% endif %}</nav>
+{% if day.failed_repos %}<p class="notice">Could not check: {{ day.failed_repos|join(", ") }}.</p>{% endif %}
+{% if day.entries %}
+<div class="filters" hidden>
+<select id="kind" aria-label="Type"><option value="">All types</option>{% for k, label in kinds.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select>
+<select id="repo" aria-label="Repository"><option value="">All repositories</option>{% for r in day.entries|map(attribute="pr.repo")|unique|sort %}<option>{{ r }}</option>{% endfor %}</select>
+<span id="nomatch" hidden>No matches today.</span>
+</div>
+<ol class="entries">
+{% for e in day.entries %}
+<li class="entry" data-kind="{{ e.score.kind }}" data-repo="{{ e.pr.repo }}" value="{{ e.rank }}">
+<span class="rank" aria-hidden="true">{{ e.rank }}</span>
+<article>
+{{ m.tagline(e) }}
+<h2><a href="{{ root }}e/{{ e.pr.key }}.html">{{ e.research.headline if e.research else e.score.one_liner }}</a></h2>
+{{ m.banner(e) }}
+{% if e.research %}<p>{{ e.research.why_it_matters }}</p><p class="lesson"><b>Lesson.</b> {{ e.research.lesson }}</p>{% endif %}
+<details><summary>Details and sources</summary>{{ m.body(e) }}</details>
+</article>
+</li>
+{% endfor %}
+</ol>
+{% else %}<p class="quiet">Nothing cleared the bar on {{ day.date|nice }}.</p>{% endif %}
+{% if day.others %}
+<details class="also"><summary>Also merged: {{ day.others|length }} more ({{ day.noise_count }} filtered as noise)</summary>
+<ul>{% for o in day.others %}<li><a href="{{ o.url }}">{{ o.repo }} #{{ o.number }}</a> {{ o.one_liner }}</li>{% endfor %}</ul>
+</details>
+{% endif %}
+{% endif %}
+{% endblock %}

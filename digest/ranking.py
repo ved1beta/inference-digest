@@ -35,7 +35,7 @@ def score_prs(prs: list[PR], llm: LLM, cfg: Config) -> dict[str, Score]:
         except Exception as e:
             return e
 
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(one, prs))
     failed = [r for r in results if isinstance(r, Exception)]
     if failed:
