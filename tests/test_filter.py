@@ -15,3 +15,5 @@ def test_empty_files_kept(): assert why(files=[]) is None
 def test_human_bump_kept(): assert why(author="alice", title="Bump default max batch size") is None
 def test_pytorch_sdpa_kept(): assert why(repo="pytorch/pytorch", title="[cuDNN][SDPA] Zero query gradients", files=["aten/x.cpp"]) is None
 def test_source_with_test_in_name_kept(): assert why(files=["vllm/latest/core.py"]) is None
+def test_pytorch_ci_labels_do_not_count(): assert why(repo="pytorch/pytorch", title="Fix typo", files=["torch/optim/adam.py"], labels=["ciflow/inductor"]) == "not inference-relevant"
+def test_pytorch_int8_kept(): assert why(repo="pytorch/pytorch", title="Vectorize int8 _int_mm", files=["aten/x.cpp"]) is None
