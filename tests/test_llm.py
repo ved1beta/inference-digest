@@ -88,3 +88,27 @@ def test_search_request_and_cost(tmp_path):
     assert llm.with_search(GLM, "s", "u", .2) == "notes"
     assert f.calls[0]["extra_headers"] == {"x-baseten-server-tools": "true"}
     assert saved(tmp_path)["2026-12-10"] == pytest.approx(0.14 + 0.06)
+
+def api_error(code):
+    import httpx, openai
+    r = httpx.Response(code, request=httpx.Request("POST", "https://x"))
+    return openai.APIStatusError("e", response=r, body=None)
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    import digest.llm; monkeypatch.setattr(digest.llm.time, "sleep", lambda s: None)
+
+def test_rate_limit_retried_free(tmp_path):
+    llm, f, _ = setup(tmp_path, api_error(429), reply('{"a":1}', 0, 0)); go(llm)
+    assert len(f.calls) == 2 and saved(tmp_path)["2026-12-10"] == 0
+def test_server_error_is_charged_per_attempt(tmp_path):
+    llm, _, _ = setup(tmp_path, api_error(504), reply('{"a":1}', 0, 0)); go(llm)
+    assert saved(tmp_path)["2026-12-10"] == pytest.approx(.05)
+def test_bad_request_not_retried_or_charged(tmp_path):
+    llm, f, _ = setup(tmp_path, api_error(400))
+    with pytest.raises(Exception): go(llm)
+    assert len(f.calls) == 1 and saved(tmp_path)["2026-12-10"] == 0
+def test_two_processes_share_spend(tmp_path):
+    a, b = budget(tmp_path), budget(tmp_path)
+    for x in (a, b, a): x.reserve(.1); x.settle(.1, .1)
+    assert saved(tmp_path)["2026-12-10"] == pytest.approx(.3)

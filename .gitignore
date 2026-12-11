@@ -6,3 +6,4 @@ data/cache/
 out/
 public/
 .superpowers/
+data/*.lock

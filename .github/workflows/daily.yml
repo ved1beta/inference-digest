@@ -15,6 +15,7 @@ permissions: {}
 jobs:
   # Reads untrusted text and holds the model key, so it cannot write to the repo.
   generate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -22,10 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main  # the latest spend record, even when an old run is re-run
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked --no-dev
       - name: Build the day
+        timeout-minutes: 100
         env:
           BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -43,7 +46,7 @@ jobs:
   # Can write to the repo, so it gets no model key and runs no model.
   publish:
     needs: generate
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.generate.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -55,25 +58,34 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked --no-dev
       - uses: actions/download-artifact@v4
         with:
           name: data
           path: artifact
-      - name: Validate and commit
+      - name: Record spend
         run: |
-          jq -e 'type == "object" and all(.[]; type == "number")' artifact/spend.json > /dev/null
-          cp artifact/spend.json data/spend.json
-          if [ -d artifact/days ]; then cp artifact/days/????-??-??.json data/days/; fi
-          uv run --no-sync digest site
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/days data/spend.json
-          if ! git diff --cached --quiet; then
-            git commit -m "data: digest update"
-            git push
-          fi
+          jq -e 'type == "object" and all(.[]; type == "number")' artifact/spend.json > /dev/null
+          test -f data/spend.json || echo '{}' > data/spend.json
+          jq -s '[.[] | to_entries[]] | group_by(.key) | map({key: .[0].key, value: (map(.value) | max)}) | from_entries' \
+            data/spend.json artifact/spend.json > spend.tmp
+          mv spend.tmp data/spend.json
+          git add data/spend.json
+          git diff --cached --quiet || git commit -m "data: record spend"
+          git pull --rebase && git push
+      - name: Build the site and commit the day
+        run: |
+          mkdir -p data/days
+          if [ -d artifact/days ]; then cp artifact/days/????-??-??.json data/days/; fi
+          uv run --no-sync digest site
+          git add data/days
+          git diff --cached --quiet || git commit -m "data: digest update"
+          git pull --rebase && git push
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

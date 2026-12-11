@@ -3,6 +3,7 @@ import html
 import ipaddress
 import re
 import socket
+import time
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
 
@@ -11,7 +12,8 @@ import httpx
 from .dossier import Dossier, norm_url
 from .models import PR, Claim, Research
 
-MIN_QUOTE, MIN_TITLE = 15, 8
+MIN_QUOTE, MIN_TITLE, MIN_CLAIMS = 15, 8, 3
+FETCH_SECONDS = 20
 
 
 def _plain(text: str) -> str:
@@ -54,7 +56,9 @@ def verify(r: Research, pr: PR, dossier: Dossier, fetch: Callable[[str], str | N
     return r.model_copy(update=cleaned), removed
 
 
-def confidence(removed: int) -> str:
+def confidence(removed: int, kept: int) -> str:
+    if kept < MIN_CLAIMS:
+        return "low"
     return "high" if removed == 0 else "medium" if removed <= 2 else "low"
 
 
@@ -69,8 +73,29 @@ def _is_public(url: str) -> bool:
         return False
 
 
+def _text(page: str) -> str:
+    """Visible text of an HTML page. Single pass: pages are hostile, and regex tag-stripping can go quadratic."""
+    out, i = [], 0
+    while (j := page.find("<", i)) >= 0:
+        out.append(page[i:j])
+        hidden = re.compile(r"<(script|style)\b", re.I).match(page, j)
+        if hidden:
+            end = re.compile(f"</{hidden[1]}", re.I).search(page, j)
+            if not end:
+                break
+            j = end.start()
+        close = page.find(">", j)
+        if close < 0:
+            break
+        i = close + 1
+    else:
+        out.append(page[i:])
+    return html.unescape(" ".join(out))
+
+
 def fetch(url: str) -> str | None:
     """Text of a public web page, or None. URLs come from a model, so private addresses are refused."""
+    deadline = time.monotonic() + FETCH_SECONDS
     try:
         with httpx.Client(timeout=10, headers={"User-Agent": "Mozilla/5.0 (compatible; inference-digest)"}) as client:
             for _ in range(5):
@@ -85,10 +110,11 @@ def fetch(url: str) -> str | None:
                     body = b""
                     for chunk in r.iter_bytes():
                         body += chunk
+                        if time.monotonic() > deadline:
+                            return None
                         if len(body) > 2_000_000:
                             break
-                text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", body.decode("utf-8", "replace"))
-                return html.unescape(re.sub(r"<[^>]+>", " ", text))
+                return _text(body.decode("utf-8", "replace"))
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
         pass
     return None

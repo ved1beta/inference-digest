@@ -94,7 +94,7 @@ def build_dossier(gh: GitHub, pr: PR) -> Dossier:
     queue = [(r, 1) for r in _refs(pr.body + "\n" + talk, pr.repo)]
     while queue and tried < MAX_REFS:
         (repo, kind, number), hop = queue.pop(0)
-        if (repo.lower(), number) in seen:
+        if (repo.lower(), number) in seen or any(set(part) == {"."} for part in repo.split("/")):
             continue
         seen.add((repo.lower(), number))
         tried += 1
@@ -105,7 +105,7 @@ def build_dossier(gh: GitHub, pr: PR) -> Dossier:
             if not public.get(repo, repo == pr.repo):
                 continue
             item = gh.get_json(f"/repos/{repo}/issues/{number}")
-        except httpx.HTTPError:
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
             continue
         text = f"{item['title']} ({item['state']})\n\n{item['body'] or ''}"
         if hop == 1:

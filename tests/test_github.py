@@ -35,7 +35,7 @@ def test_paginates():
 
 @respx.mock
 def test_pytorch_uses_merged_label_query():
-    r = respx.post(GQL).mock(return_value=page([node(1, mergedAt=None)]))
+    r = respx.post(GQL).mock(return_value=page([node(1, mergedAt=None, timelineItems={"nodes": [{"closer": {"__typename": "Commit"}}]})]))
     prs = GitHub("t").merged_prs(TORCH, DAY)
     q = json.loads(r.calls[0].request.content)["variables"]["q"]
     assert "label:Merged" in q and "is:closed" in q and "is:merged" not in q
@@ -101,9 +101,28 @@ def test_revert_in_other_repo_ignored():
     rev = make_pr(repo="sgl-project/sglang", title="Revert x", body="#12")
     assert GitHub("t").find_revert(make_pr(number=12), [rev]) is None
 
+EVENTS = "https://api.github.com/repos/pytorch/pytorch/issues/5/events"
+LAND = {"event": "closed", "commit_id": "abc", "created_at": "2026-12-10T01:00:00Z"}
+def label(when): return {"event": "labeled", "label": {"name": "Reverted"}, "created_at": when}
+
+@pytest.mark.parametrize("events,reverted", [
+    ([LAND, label("2026-12-10T05:00:00Z")], True),
+    ([label("2026-12-09T05:00:00Z"), LAND], False),   # re-landed
+    ([LAND], False)])
 @respx.mock
-def test_pytorch_reverted_label_found():
-    respx.get("https://api.github.com/repos/pytorch/pytorch/issues/5").mock(
-        return_value=httpx.Response(200, json={"labels": [{"name": "Reverted"}]}))
+def test_pytorch_revert_is_newer_than_landing(events, reverted):
+    respx.get(url__startswith=EVENTS).mock(return_value=httpx.Response(200, json=events))
     pr = make_pr(repo="pytorch/pytorch", number=5)
-    assert GitHub("t").find_revert(pr, []) == str(pr.url)
+    assert GitHub("t").find_revert(pr, []) == (str(pr.url) if reverted else None)
+
+def closed(kind): return {"nodes": [{"closer": kind and {"__typename": kind}}]}
+
+@respx.mock
+def test_pytorch_pr_closed_by_hand_is_not_merged():
+    respx.post(GQL).mock(return_value=page([node(1, timelineItems=closed(None)), node(2, timelineItems=closed("Commit"))]))
+    assert [p.number for p in GitHub("t").merged_prs(TORCH, DAY)] == [2]
+
+def rev(title, body=""): return GitHub("t").find_revert(make_pr(number=1234, title="Add fast path"), [make_pr(number=40, title=title, body=body)])
+def test_revert_by_url(): assert rev("Revert fast path", "Reverts https://github.com/vllm-project/vllm/pull/1234")
+def test_mention_in_revert_is_not_a_revert(): assert rev("Revert other", "Reverts #1200; conflicts with #1234") is None
+def test_reland_is_not_a_revert(): assert rev('Revert "Revert "Add fast path (#1234)""', "Reverts #1300") is None

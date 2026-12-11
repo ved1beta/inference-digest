@@ -51,3 +51,4 @@ def test_norm_url():
     same = {norm_url(u) for u in ("https://github.com/A/b/pull/5", "https://github.com/a/b/issues/5#x", "https://github.com/a/b/pull/5/files")}
     assert len(same) == 1
     assert norm_url("https://arxiv.org/pdf/2309.06180v2.pdf") == norm_url("http://arxiv.org/abs/2309.06180")
+def test_path_tricks_ignored(): assert "Issue 20" not in build("../user#20", issues={20: "x"}).text

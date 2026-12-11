@@ -35,7 +35,10 @@ def test_arxiv_pdf_checked_as_abs():
     r, _ = run(paper=paper("https://arxiv.org/pdf/2309.06180v1"), pages={ARX: TITLE}); assert r.paper.url == ARX
 def test_wrong_paper_removed():
     r, n = run(paper=paper(), pages={ARX: "Some other title entirely"}); assert r.paper is None and n == 1
-def test_confidence(): assert [v.confidence(i) for i in (0, 1, 2, 3)] == ["high", "medium", "medium", "low"]
+def test_confidence(): assert [v.confidence(i, 5) for i in (0, 1, 2, 3)] == ["high", "medium", "medium", "low"]
+def test_no_evidence_is_low_confidence(): assert v.confidence(0, 2) == "low"
+def test_hostile_page_is_fast(monkeypatch):
+    import time; t = time.time(); v._text("<" * 2_000_000); v._text("<script>" * 200_000); assert time.time() - t < 2
 
 def dns(monkeypatch, **hosts):
     monkeypatch.setattr(v.socket, "getaddrinfo", lambda h, *a, **k: [(0, 0, 0, "", (hosts[h.replace(".", "_")], 443))])

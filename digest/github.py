@@ -13,7 +13,8 @@ API = "https://api.github.com"
 QUERY = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:50,after:$after){
  pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number title body url additions deletions
  mergedAt closedAt author{login __typename} labels(first:30){nodes{name}}
- files(first:100){totalCount nodes{path}}}}}}"""
+ files(first:100){totalCount nodes{path}}
+ timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{closer{__typename}}}}}}}}"""
 
 
 class GitHub:
@@ -56,25 +57,36 @@ class GitHub:
                 raise RuntimeError(f"GitHub: {data['errors'][0]['message']}")
             search = data["data"]["search"]
             for n in search["nodes"]:
-                if n:
+                if n and (repo.rule != "pytorch" or _landed(n)):
                     found[n["number"]] = _to_pr(repo.name, n)
             if not search["pageInfo"]["hasNextPage"]:
                 return list(found.values())
             after = search["pageInfo"]["endCursor"]
 
     def find_revert(self, pr: PR, day_prs: list[PR]) -> str | None:
-        number = re.compile(rf"#{pr.number}\b")
+        claim = re.compile(rf"\breverts?:?\s+(?:https://github\.com/{re.escape(pr.repo)}/pull/|(?:{re.escape(pr.repo)})?#)"
+                           rf"{pr.number}\b", re.I)
         for p in day_prs:
             if p.repo != pr.repo or p.number == pr.number or not p.title.lower().startswith("revert"):
                 continue
-            text = f"{p.title}\n{p.body}"
-            if number.search(text) or f"/pull/{pr.number}" in text.split() or pr.title in p.title:
+            if len(re.findall("revert", p.title, re.I)) > 1:  # a revert of a revert puts the change back
+                continue
+            if claim.search(f"{p.title}\n{p.body}") or f'"{pr.title}"' in p.title or f'"{pr.title} (#' in p.title:
                 return p.url
         if pr.repo == "pytorch/pytorch":
-            labels = self.get_json(f"/repos/{pr.repo}/issues/{pr.number}")["labels"]
-            if any(l["name"] == "Reverted" for l in labels):
+            # The Reverted label stays on after a re-land, so it only counts if it is newer than the landing.
+            events = self.get_json(f"/repos/{pr.repo}/issues/{pr.number}/events?per_page=100")
+            landed = max((e["created_at"] for e in events if e["event"] == "closed" and e.get("commit_id")), default="")
+            if any(e["event"] == "labeled" and e["label"]["name"] == "Reverted" and e["created_at"] > landed
+                   for e in events):
                 return pr.url
         return None
+
+
+def _landed(n: dict) -> bool:
+    """PyTorch's bot lands by commit; a PR closed by hand has no closer, whatever its labels say."""
+    events = (n.get("timelineItems") or {}).get("nodes") or []
+    return bool(events and (events[-1].get("closer") or {}).get("__typename") == "Commit")
 
 
 def _to_pr(repo: str, n: dict) -> PR:

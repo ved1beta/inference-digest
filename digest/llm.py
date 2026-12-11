@@ -1,12 +1,15 @@
+import contextlib
+import fcntl
 import json
 import os
 import re
 import threading
+import time
 from datetime import date
 from pathlib import Path
 from typing import TypeVar
 
-from openai import APIStatusError, OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI
 from pydantic import BaseModel, ValidationError
 
 from .config import Config
@@ -31,26 +34,32 @@ class Budget:
     def __init__(self, path: Path, day: date, day_limit: float, total_limit: float):
         self._path, self._day = path, str(day)
         self._day_limit, self._total_limit = day_limit, total_limit
-        self._spent: dict[str, float] = json.loads(path.read_text()) if path.exists() else {}
         self._held = 0.0
         self._lock = threading.Lock()
 
+    @contextlib.contextmanager
+    def _spend(self):
+        """The spend file's contents, locked against other threads and processes."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, open(self._path.with_suffix(".lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield json.loads(self._path.read_text()) if self._path.exists() else {}
+
     def reserve(self, usd: float) -> None:
-        with self._lock:
+        with self._spend() as spent:
             pending = self._held + usd
-            if self._spent.get(self._day, 0) + pending > self._day_limit:
+            if spent.get(self._day, 0) + pending > self._day_limit:
                 raise BudgetExceeded("daily limit reached")
-            if sum(self._spent.values()) + pending > self._total_limit:
+            if sum(spent.values()) + pending > self._total_limit:
                 raise BudgetExceeded("total limit reached")
             self._held += usd
 
     def settle(self, reserved: float, actual: float) -> None:
-        with self._lock:
+        with self._spend() as spent:
             self._held -= reserved
-            self._spent[self._day] = self._spent.get(self._day, 0) + actual
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            spent[self._day] = spent.get(self._day, 0) + actual
             tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({k: round(v, 5) for k, v in sorted(self._spent.items())}, indent=1) + "\n")
+            tmp.write_text(json.dumps({k: round(v, 5) for k, v in sorted(spent.items())}, indent=1) + "\n")
             tmp.replace(self._path)
 
 
@@ -58,9 +67,23 @@ class LLM:
     def __init__(self, cfg: Config, budget: Budget, client: OpenAI | None = None):
         self._cfg, self._budget = cfg, budget
         self._client = client or OpenAI(api_key=os.environ["BASETEN_API_KEY"], base_url=BASE_URL,
-                                        max_retries=6, timeout=600)
+                                        max_retries=0, timeout=300)
 
     def _call(self, model: str, reserve: float, search: bool, **kw):
+        """Retries here, not in the SDK, so that every attempt that might be billed is budgeted."""
+        for attempt in range(6):
+            try:
+                return self._attempt(model, reserve, search, **kw)
+            except APIStatusError as e:
+                if (e.status_code == 429 and attempt < 5) or (e.status_code >= 500 and attempt < 2):
+                    time.sleep(min(60, 5 * 2 ** attempt))
+                    continue
+                raise
+            except APIConnectionError:
+                if attempt >= 1:
+                    raise
+
+    def _attempt(self, model: str, reserve: float, search: bool, **kw):
         allowance = SEARCH_USD if search else 0.0
         held = reserve + allowance
         self._budget.reserve(held)
@@ -72,8 +95,9 @@ class LLM:
                 price_in, price_out = self._cfg.prices[model]
                 cost = (tokens[0] * price_in + tokens[1] * price_out) / 1e6 + allowance
             return r
-        except APIStatusError:
-            cost = 0.0  # rejected, not billed
+        except APIStatusError as e:
+            if e.status_code < 500:
+                cost = 0.0  # rejected, not billed
             raise
         finally:
             self._budget.settle(held, cost)

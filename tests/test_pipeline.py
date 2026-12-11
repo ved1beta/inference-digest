@@ -30,7 +30,7 @@ def env(tmp_path, monkeypatch):
     return e
 def test_writes_day(env):
     env.run(); d = env.day()
-    assert len(d.entries) == 4 and d.entries[0].research.headline == "h" and d.noise_count == 1 and d.entries[0].confidence == "high"
+    assert len(d.entries) == 4 and d.entries[0].research.headline == "h" and d.noise_count == 1 and d.entries[0].confidence == "low"
 def test_unselected_prs_listed_as_others(env):
     env.run(); assert len(env.day().others) == 2
 def test_research_failure_retries_then_one_liner(env):
@@ -56,3 +56,28 @@ def test_revert_updates_past_day(env):
     env.gh.reverted = "https://github.com/x/y/pull/7"; env.run()
     d = json.loads((env.root / "data/days/2026-12-01.json").read_text())
     assert d["entries"][0]["reverted_by"].endswith("/7")
+def test_mostly_unscored_day_fails_instead_of_publishing(env, monkeypatch):
+    monkeypatch.setattr(pipeline, "score_prs", lambda p, llm, cfg: {})
+    with pytest.raises(RuntimeError): env.run()
+    assert not (env.root / "data/days/2026-12-10.json").exists()
+def clear_cache(env):
+    import shutil; shutil.rmtree(env.root / "data/cache")
+def test_rerun_without_cache_reuses_published_research(env):
+    env.run(); clear_cache(env); env.error = BudgetExceeded(); env.run()
+    assert all(e.research for e in env.day().entries) and env.calls["research"] == 4
+def test_less_researched_rerun_keeps_old_day(env, monkeypatch):
+    env.run(); clear_cache(env); env.error = BadOutput()
+    monkeypatch.setattr(pipeline, "score_prs", lambda p, llm, cfg: {x.key: make_score(impact=5 if x.number > 4 else 4) for x in p})
+    env.run(); assert sum(bool(e.research) for e in env.day().entries) == 4
+def test_rerun_keeps_revert_banner(env):
+    env.gh.reverted = "https://github.com/x/y/pull/7"; env.run()
+    env.gh.reverted = None; env.run()
+    assert env.day().entries[0].reverted_by
+def test_day_saved_after_each_entry(env, monkeypatch):
+    real, seen = pipeline.research_entry, []
+    def stop(e, *a, **k):
+        if e.rank == 3: raise KeyboardInterrupt
+        real(e, *a, **k)
+    monkeypatch.setattr(pipeline, "research_entry", stop)
+    with pytest.raises(KeyboardInterrupt): env.run()
+    assert sum(bool(e.research) for e in env.day().entries) == 2

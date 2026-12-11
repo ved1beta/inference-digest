@@ -12,7 +12,7 @@ from .dossier import build_dossier
 from .filter import drop_reason
 from .github import GitHub, collect
 from .llm import LLM, Budget, BudgetExceeded
-from .models import PR, Day, Entry, Other, Research, Score
+from .models import PR, Claim, Day, Entry, Other, Research, Score
 from .ranking import score_prs, select, total
 from .research import research
 
@@ -48,6 +48,10 @@ def pick(day: date, cfg: Config, gh: GitHub, llm: LLM, root: Path, fresh: bool =
     scores = {k: Score(**s) for k, s in (_load(cache / "scores.json", fresh) or {}).items()}
     scores |= score_prs([p for p in kept if p.key not in scores], llm, cfg)
     _save(cache / "scores.json", {k: s.model_dump() for k, s in scores.items()})
+    done = sum(p.key in scores for p in kept)
+    if done < 0.8 * len(kept):
+        # Publishing now would call an outage or a spent budget a quiet day.
+        raise RuntimeError(f"only {done} of {len(kept)} pull requests were scored")
 
     entries = select(kept, scores, cfg)
     shown = {(e.pr.repo, n) for e in entries for n in [e.pr.number, *e.related]}
@@ -74,7 +78,8 @@ def research_entry(e: Entry, gh: GitHub, llm: LLM, model: str, cache: Path, fres
         except Exception as err:
             print(f"research: {e.pr.key}: {type(err).__name__}: {err}"[:300], file=sys.stderr)
             continue
-        e.research, e.confidence = found, v.confidence(removed)
+        kept = sum(bool(c.text) for _, c in found if isinstance(c, Claim))
+        e.research, e.confidence = found, v.confidence(removed, kept)
         _save(path, {"research": found.model_dump(mode="json"), "confidence": e.confidence, "removed": removed})
         return
 
@@ -88,7 +93,9 @@ def mark_reverts(gh: GitHub, root: Path, day: date, prs: list[PR]) -> None:
         changed = False
         for e in d.entries:
             try:
-                if not e.reverted_by and (url := gh.find_revert(e.pr, prs)):
+                url = gh.find_revert(e.pr, prs)
+                relanded = e.reverted_by == e.pr.url and not url  # PyTorch reverts in place, and can undo it
+                if relanded or (url and not e.reverted_by):
                     e.reverted_by = url
                     changed = True
             except Exception as err:
@@ -104,14 +111,34 @@ def run_day(day: date, cfg: Config, until: Literal["select", "publish"] = "publi
     result, prs = pick(day, cfg, gh, llm, root, fresh)
     if until == "select":
         return result
+    path = root / f"data/days/{day}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = Day.model_validate_json(path.read_text()) if path.exists() else Day(date=day)
+    before = {e.pr.key: e for e in old.entries}
     for e in result.entries:
+        if e.pr.key in before:
+            e.reverted_by = before[e.pr.key].reverted_by
+            if not fresh:
+                e.research, e.confidence = before[e.pr.key].research, before[e.pr.key].confidence
+
+    def save() -> None:
+        """Saved after every entry, but never over a version of the day with more research in it."""
+        if _researched(result) >= _researched(old):
+            path.write_text(result.model_dump_json(indent=1) + "\n")
+
+    save()
+    for e in result.entries:
+        if e.research:
+            continue
         try:
             research_entry(e, gh, llm, cfg.models.research, cache, fresh)
         except BudgetExceeded as err:
             print(f"research stopped: {err}", file=sys.stderr)
             break
-    path = root / f"data/days/{day}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(result.model_dump_json(indent=1) + "\n")
+        save()
     mark_reverts(gh, root, day, prs)
     return result
+
+
+def _researched(d: Day) -> int:
+    return sum(e.research is not None for e in d.entries)
