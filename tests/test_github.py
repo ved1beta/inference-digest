@@ -71,8 +71,9 @@ class Fake:
         return [make_pr(repo=repo.name)]
 
 def test_one_repo_failure_is_reported():
-    prs, failed = collect(Fake("sgl-project/sglang"), load_config(), DAY)
-    assert len(prs) == 9 and failed == ["sgl-project/sglang"]
+    cfg = load_config()
+    prs, failed = collect(Fake("sgl-project/sglang"), cfg, DAY)
+    assert len(prs) == len(cfg.repos) - 1 and failed == ["sgl-project/sglang"]
 
 def test_all_repos_failing_raises():
     with pytest.raises(RuntimeError): collect(Fake("all"), load_config(), DAY)

@@ -2,6 +2,8 @@ repos = [
   { name = "vllm-project/vllm" },
   { name = "sgl-project/sglang" },
   { name = "NVIDIA/Megatron-LM" },
+  { name = "pytorch/torchtitan" },
+  { name = "deepspeedai/DeepSpeed" },
   { name = "pytorch/pytorch", rule = "pytorch" },
   { name = "triton-lang/triton" },
   { name = "NVIDIA/TensorRT-LLM" },

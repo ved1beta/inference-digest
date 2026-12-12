@@ -14,6 +14,6 @@ def test_javascript_url_rejected():
     with pytest.raises(ValidationError): Claim(text="x", source_url="javascript:alert(1)")
 def test_config_matches_spec():
     c = load_config()
-    assert len(c.repos) == 10 and c.weights == {"impact": .4, "reach": .3, "lesson": .3}
+    assert len(c.repos) == 12 and c.weights == {"impact": .4, "reach": .3, "lesson": .3}
     assert c.limits.day_usd == 4 and c.limits.total_usd == 95
     assert [r.rule for r in c.repos if r.name == "pytorch/pytorch"] == ["pytorch"]
