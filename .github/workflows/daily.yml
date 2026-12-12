@@ -1,5 +1,7 @@
 name: daily
 on:
+  schedule:
+    - cron: "0 2 * * *"  # 02:00 UTC, builds the previous UTC day
   workflow_dispatch:
     inputs:
       date:
