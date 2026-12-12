@@ -1,0 +1,2382 @@
+{
+ "date": "2026-12-05",
+ "entries": [
+  {
+   "rank": 1,
+   "pr": {
+    "repo": "vllm-project/vllm",
+    "number": 50691,
+    "title": "[Bugfix] Fix DeepSeek MoE sequence-parallel layout tracking",
+    "body": "## Purpose\n\n`deepseek_v2.py` decides whether `hidden_states` are sequence-parallel by comparing the first dimension against the full token count. That inference is ambiguous, and single-token decode is exactly where it breaks.\n\nWith TP=2 and one decode token, `ceil(1 / 2) == 1`, so a full input and a padded local shard both have one row:\n\n| Value | First dimension | Data represented |\n| --- | ---: | --- |\n| Full decode input | 1 | Real token |\n| TP rank 0 local shard | 1 | Real token |\n| TP rank 1 local shard | 1 | Padding row |\n\nWhen the check misfires, the layer skips its entry all-gather. Each TP rank then runs attention on a different row — rank > 0 holds padding — and the following `reduce_scatter` sums misaligned partials, so decode output is corrupted.\n\nThis is the same root cause as #50681 / #50685, which fix `qwen3_next.py`. `deepseek_v2.py` carries an independent copy of the pattern, introduced earlier by #46635, so #50685 does not cover it. This PR mirrors that fix so the two read the same way.\n\n### Sites fixed\n\nAll four shape comparisons on `main` (`63e78ce`):\n\n1. Layer-entry inference — [`deepseek_v2.py#L1300-L1304`](https://github.com/vllm-project/vllm/blob/63e78ce3652f4f94e9f484f40db71ca4cf019f21/vllm/model_executor/models/deepseek_v2.py#L1300-L1304)\n2. All-gather that restores the full layout before a non-SP layer — [`#L1476-L1479`](https://github.com/vllm-project/vllm/blob/63e78ce3652f4f94e9f484f40db71ca4cf019f21/vllm/model_executor/models/deepseek_v2.py#L1476-L1479)\n3. Aux hidden state capture (EAGLE) — [`#L1488`](https://github.com/vllm-project/vllm/blob/63e78ce3652f4f94e9f484f40db71ca4cf019f21/vllm/model_executor/models/deepseek_v2.py#L1488)\n4. Trailing all-gather before the final norm — [`#L1503`](https://github.com/vllm-project/vllm/blob/63e78ce3652f4f94e9f484f40db71ca4cf019f21/vllm/model_executor/models/deepseek_v2.py#L1503)\n\n### Approach\n\nTrack the layout explicitly instead of inferring it, following #50685:\n\n- `DeepseekV2Model.forward` carries a `hidden_states_are_sequence_parallel` flag.\n- It is passed to each layer as `input_is_sequence_parallel`, replacing the in-layer inference.\n- It is set from `layer.use_sequence_parallel_moe` after each layer, and cleared wherever an all-gather restores the full layout.\n\nThe reduce-scatter optimization itself is unchanged; only the layout bookkeeping moves from shapes to explicit state. DeepSeek's dense/MoE interleave (`first_k_dense_replace`, `moe_layer_freq`) is what site 2 exists for, and it stays correct: a dense layer after a MoE layer still gathers first and hands the layer a full input.\n\nSequence-parallel MoE already requires `pipeline_parallel_size == 1`, so the `IntermediateTensors` PP path always carries full states and needs no change.\n\n### Affected models\n\nEverything routed through `DeepseekV2Model` / `DeepseekV2DecoderLayer`:\n\n- `DeepseekForCausalLM`\n- `DeepseekV2ForCausalLM`\n- `DeepseekV3ForCausalLM`, `DeepseekV32ForCausalLM`\n- `GlmMoeDsaForCausalLM`\n- `MistralLarge3ForCausalLM` (subclasses `DeepseekV3ForCausalLM`)\n- `EagleMistralLarge3Model` (inherits `DeepseekV2Model.forward`)\n\n`input_is_sequence_parallel` is a trailing keyword argument defaulting to `False`, so the other callers of `DeepseekV2DecoderLayer` are unaffected:\n\n- `deepseek_mtp.py` and `longcat_flash_mtp.py` run a single `mtp_block` with `residual=None`, which the old code also evaluated as not sequence-parallel. Both already handle their own trailing all-gather.\n- `deepseek_eagle.py` keeps its own layer loop. It has no sequence-parallel handling at all — no all-gather anywhere, including before its final norm — so MoE SP is not functional on that draft path before or after this change. For the usual single-layer EAGLE draft the behaviour is identical either way. Left alone deliberately to keep this PR to the bug; happy to fold in a follow-up if maintainers prefer.\n\nModels that only borrow submodules from `deepseek_v2.py` (`AXK1`, `glm4_moe_lite`, `longcat_flash`, `deepseek_eagle3`) have their own model loops and are untouched.\n\n## Test Plan\n\nNew CPU unit test, `tests/model_executor/test_deepseek_v2_sequence_parallel.py`, drives `DeepseekV2Model.forward` with recording stub layers and a fake all-gather, so the layout state machine is checked without GPUs:\n\n```bash\npytest tests/model_executor/test_deepseek_v2_sequence_parallel.py\n```\n\nIt asserts, over `num_tokens` in `{1, 2, 7, 8}` and five dense/MoE layer arrangements, that every layer receives a row count consistent with the layout flag it was handed, that the model returns the full sequence, and that the all-gathers happen exactly where they should. The single-token cases assert on all-gather counts rather than shapes, since shapes are ambiguous there — which is the bug.\n\nEnd-to-end, on 4 GPUs (default `--all2all-backend` selects `allgather_reducescatter`, which enables `use_sequence_parallel_moe`):\n\n```bash\nvllm serve deepseek-ai/DeepSeek-V2-Lite \\\n  --tensor-parallel-size 2 --data-parallel-size 2 --enable-expert-parallel \\\n  --enforce-eager --trust-remote-code --max-model-len 2048 --max-num-seqs 4\n```\n\nthen a single greedy request (`temperature: 0`, `max_tokens: 64`), one at a time so every decode step is a single-token batch.\n\n`tests/model_executor/test_mistral_large_3_eagle.py` needed two lines: its `DummyDecoderLayer` now accepts the new keyword argument and declares `use_sequence_parallel_moe`, which the model loop previously only read behind a short-circuit.\n\n## Test Result\n\nThe new unit test fails on `main` and passes with this change. On `main` the single-token cases show the trailing all-gather being skipped entirely, which is the corruption path.\n\n```text\ntests/model_executor/test_deepseek_v2_sequence_parallel.py .................. 24 passed\ntests/model_executor/test_mistral_large_3_eagle.py ......................... 4 passed\n```\n\nGPU verification in progress.\n",
+    "author": "thegoldenflow",
+    "url": "https://github.com/vllm-project/vllm/pull/50691",
+    "labels": [
+     "bug",
+     "ready",
+     "deepseek",
+     "mistral"
+    ],
+    "files": [
+     "tests/model_executor/test_deepseek_v2_sequence_parallel.py",
+     "tests/model_executor/test_mistral_large_3_eagle.py",
+     "vllm/model_executor/models/deepseek_v2.py"
+    ],
+    "files_truncated": false,
+    "additions": 140,
+    "deletions": 24,
+    "merged_at": "2026-12-05T22:39:49Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix DeepSeek MoE sequence-parallel layout tracking that corrupted decode outputs for single-token batches.",
+    "impact": 5,
+    "impact_why": "Silent wrong outputs on multi-GPU decode with single-token batches, affecting common DeepSeek models.",
+    "reach": 4,
+    "reach_why": "Affects many DeepSeek/GLM/Mistral derivatives but only when sequence-parallel MoE is enabled.",
+    "lesson": 4,
+    "lesson_why": "Teaches that inferring tensor layout from shapes is fragile, especially with ambiguous dimensions; explicit state tracking is safer.",
+    "silent_wrong_output": true
+   },
+   "total": 4.4,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 2,
+   "pr": {
+    "repo": "NVIDIA/Megatron-LM",
+    "number": 9497,
+    "title": "Pin the cuDNN frontend's cuTile launch autotune through the Triton autotune policy",
+    "body": "- [x] I, the PR author, have personally reviewed every line of this PR.\r\n\r\n# What does this PR do?\r\n\r\nMakes the cuDNN frontend's cuTile GDN/KDA kernels replay bit-exactly across ranks and runs, by binding their launch autotune to `megatron.core.tuning`'s autotune policy.\r\n\r\ncudnn-frontend times `occupancy x num_worker_warps` per process, and the worker-warp count changes the summation order, so two ranks can write different bytes. cudnn-frontend 1.33.0 (NVIDIA/cudnn-frontend#1735) exposes two hooks on that launch. This PR binds them:\r\n\r\n- `pinned` runs the table entry for the kernel and shape, and never times anything.\r\n- `record` captures the timed winners, so `python -m megatron.core.tuning merge` builds a table.\r\n- Every choice goes into the same choice log and cross-rank agreement check as Triton's.\r\n\r\nMain changes:\r\n\r\n- `megatron/core/tuning/cutile.py` (new): the hook adapter. It owns the hooks per hook and gives them back when the policy stops intercepting. A policy change drops cudnn-frontend's launch cache.\r\n- `megatron/core/tuning/tables/sm103.json`: GB300 rows for all 14 cuTile kernels. Each recorded launch key has its majority winner over 15 repeats, and a wildcard covers other keys.\r\n- `policy.py`: `cudnn` joins the default `modules`. An explicit `--triton-autotune-modules` list must include it.\r\n- The default `auto` policy does not import the cuTile stack. A cuTile import failure logs one warning and does not stop `install()`.\r\n\r\nOut of scope, for a follow-up: a shared table-lookup helper for the Triton and cuTile adapters, and a public recording surface in place of the private names the adapter uses.\r\n\r\n## Issue tracking\r\n\r\nLinked issue: Related to NVIDIA/cudnn-frontend#1735 (merged; shipped in cudnn-frontend 1.33.0, which `main` pins since #9565).\r\n\r\n## Code provenance\r\n\r\nNo code was copied from other repositories.\r\n\r\n## Contribution process\r\n\r\n### Pre-checks\r\n\r\n- [x] I have added relevant unit tests\r\n- [ ] I have added relevant functional tests\r\n- [x] If this PR adds or changes a GPU kernel (Triton, `jit_fuser`/`torch.compile`, CUDA extension, TE or external-library dispatch, or a scatter/index accumulation), I have added or updated its bit-exact determinism test and registered it in `tests/unit_tests/determinism/kernels/manifest.py` ([guide](https://github.com/NVIDIA/Megatron-LM/blob/main/docs/developer/determinism/testing.md))\r\n- [x] I have added proper typing to my code [Typing guidelines](https://docs.python.org/3/library/typing.html)\r\n- [x] I have added relevant documentation\r\n- [ ] I have run the [autoformatter.sh](https://github.com/NVIDIA/Megatron-LM/blob/main/tools/autoformat.sh) on my PR\r\n\r\nTesting (1x GB300, the released `nvidia-cudnn-frontend==1.33.0` wheel, job 2452900, head 477db84e7):\r\n\r\n| Suite | Result |\r\n|---|---|\r\n| `tests/unit_tests/tuning` (CPU) | 109 passed, 1 skipped |\r\n| `tests/unit_tests/determinism/kernels/test_autotune_kernels.py` (GB300) | 7 passed |\r\n\r\nThe GB300 tests record cuTile GDN picks, merge them into a table, pin them, and replay forward and backward bit-exactly. They also pin GDN and KDA from the packaged table with `on_miss=\"error\"`. Black and isort were run on the changed files.\r\n\r\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\r\n",
+    "author": "ZhiyuLi-Nvidia",
+    "url": "https://github.com/NVIDIA/Megatron-LM/pull/9497",
+    "labels": [
+     "complexity: medium",
+     "Approved",
+     "26.12"
+    ],
+    "files": [
+     "docs/user-guide/deterministic-training.md",
+     "megatron/core/tuning/README.md",
+     "megatron/core/tuning/cutile.py",
+     "megatron/core/tuning/interception.py",
+     "megatron/core/tuning/policy.py",
+     "megatron/core/tuning/selection.py",
+     "megatron/core/tuning/table.py",
+     "megatron/core/tuning/tables/sm103.json",
+     "tests/unit_tests/determinism/kernels/manifest.py",
+     "tests/unit_tests/determinism/kernels/test_autotune_kernels.py",
+     "tests/unit_tests/tuning/conftest.py",
+     "tests/unit_tests/tuning/isolation.py",
+     "tests/unit_tests/tuning/test_cutile_adapter.py"
+    ],
+    "files_truncated": false,
+    "additions": 1364,
+    "deletions": 71,
+    "merged_at": "2026-12-05T03:24:21Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Binds cuDNN frontend cuTile autotune to Megatron's policy so kernels replay bit-exactly across ranks.",
+    "impact": 4,
+    "impact_why": "Fixes silent bitwise differences across ranks in cuTile kernels, critical for distributed inference reproducibility.",
+    "reach": 4,
+    "reach_why": "Affects all users of cuDNN frontend cuTile on H100/GB300, common in large-scale inference.",
+    "lesson": 4,
+    "lesson_why": "Shows a general pattern for pinning external autotune hooks into a shared policy, applicable to other frameworks.",
+    "silent_wrong_output": true
+   },
+   "total": 4.0,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 3,
+   "pr": {
+    "repo": "sgl-project/sglang",
+    "number": 55521,
+    "title": "[Fix] multimodal: Preserve session image tokens and validate prefix reuse on 1.0.x",
+    "body": "## Summary\n\n- Fixes session appends that could rewrite a saved image's cache tokens with the next image's identity.\n- Allows the Qwen caller-hash regression test to reuse the text before a changed image, while still rejecting hits on the changed image itself.\n- Preserves production InternVL2 prefix reuse. The vision session parity test opts into batch-invariant inference and keeps its exact output assertions.\n\n## Motivation\n\nThe [original release job](https://github.com/sgl-project/sglang/actions/runs/47449776183/job/145448412334) tested source at `8f4b4f78`, not a published wheel. Its same-image output mismatch and the history padding bug have different causes.\n\n1. With 3,656 identical InternVL2 prompt tokens, even reusing just 11 text tokens changed “Yes” to “No” on H200. For a fixed 1,841-token cache hit, prefilling the previous answer vs generating those tokens also changed the first output. With deterministic inference all 32 output tokens matched across session, cold and warm paths, still with the same warm hit. This explains the strict parity test, not whether the model's answer about the picture is correct.\n2. With *different* images A then B, padding the entire history with only B's metadata could rewrite both sets of image tokens to B's identity. Pad just the new turn, translate its offsets once, and keep BOS handling consistent for pre-padded inputs. No model-specific cache ban, new serving flag or performance threshold change.\n\n## Validation\n\nH200 development tests on `963ca962`: 26 units + 27 subtests; full registered InternVL2 session/branch HTTP test; InternVL2 precomputed embeddings and processor output; Qwen caller-hash collision and same-image control. All passed. No claim about a released wheel or upstream CI result.\n\nA separate same-H200 comparison across #55209 (not a final-head benchmark) did not reproduce the H100 nightly slowdown: 21,485 vs 21,652 output tok/s, median TTFT 38.82 vs 36.99 ms. The original H100 performance failure remains unconfirmed; no limits were relaxed. The [existing H100 run](https://github.com/sgl-project/sglang/actions/runs/47478939995) targets the earlier `a9384796` candidate. Main counterpart: #55525.\n\nstates:start -->\n---\n### CI States\n\nLatest PR Test (Base): <!-- slot:pr-test:start -->⊘ **Skipped** -- a maintainer comments `/tag-and-rerun-ci` to run CI tests.<!-- slot:pr-test:end -->\nLatest PR Test (Extra): <!-- slot:pr-test-extra:start -->:hourglass_flowing_sand: [Run #47481550229](https://github.com/sgl-project/sglang/actions/runs/47481550229)<!-- slot:pr-test-extra:end -->\nLatest PR Test (AMD ROCm 10): <!-- slot:pr-test-amd:start -->:heavy_minus_sign: **No AMD PR run found for this commit**.<!-- slot:pr-test-amd:end -->\n\n> [!TIP]\n> Base CI only covers the core cases, and its workload may not exercise your change. Use `/rerun-test` to run the tests your change touches, or copy this prompt for an agent:\n>\n> ```text\n> Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md\n> ```\n<!-- pr-states:end -->\n\n<!-- pr-states:start -->\n---\n### CI States\n\nLatest PR Test (Base): <!-- slot:pr-test:start -->⊘ **Skipped** -- a maintainer comments `/tag-and-rerun-ci` to run CI tests.<!-- slot:pr-test:end -->\nLatest PR Test (Extra): <!-- slot:pr-test-extra:start -->⊘ **Skipped** -- a maintainer comments `/tag-and-rerun-ci` to run CI tests.<!-- slot:pr-test-extra:end -->\nLatest PR Test (AMD ROCm 10): <!-- slot:pr-test-amd:start -->⊘ **Skipped** -- a maintainer comments `/tag-and-rerun-ci` to run CI tests.<!-- slot:pr-test-amd:end -->\n\n> [!TIP]\n> Base CI only covers the core cases, and its workload may not exercise your change. Use `/rerun-test` to run the tests your change touches, or copy this prompt for an agent:\n>\n> ```text\n> Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md\n> ```\n<!-- pr-states:end -->",
+    "author": "mickqian",
+    "url": "https://github.com/sgl-project/sglang/pull/55521",
+    "labels": [
+     "Multi-modal",
+     "npu",
+     "bypass-maintenance",
+     "highest-priority"
+    ],
+    "files": [
+     "python/sglang/srt/managers/mm_utils.py",
+     "python/sglang/srt/managers/scheduler.py",
+     "python/sglang/srt/session/session_controller.py",
+     "test/registered/sessions/test_session_control.py",
+     "test/registered/unit/managers/test_mm_pad_input_tokens.py",
+     "test/registered/vlm/test_vlm_input_format.py"
+    ],
+    "files_truncated": false,
+    "additions": 112,
+    "deletions": 12,
+    "merged_at": "2026-12-05T15:03:53Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fixed multimodal session caching that could overwrite image tokens with the next image, causing wrong answers.",
+    "impact": 4,
+    "impact_why": "Silent wrong outputs when session appends change images; no error.",
+    "reach": 3,
+    "reach_why": "Affects sglang users with multimodal session/prefix reuse.",
+    "lesson": 4,
+    "lesson_why": "Image token padding must preserve per-turn identity in cached history.",
+    "silent_wrong_output": true
+   },
+   "total": 3.7,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 4,
+   "pr": {
+    "repo": "vllm-project/vllm",
+    "number": 69905,
+    "title": "[Core][MRV2] Make the step output wait for the drafter on KV producers and receivers",
+    "body": "## Overview\n\nA KV consumer's scheduler returns a request's blocks to the pool as soon as it has the step's output. `update_from_output` advances `processed_step_seq` and drains `deferred_frees` on the premise that \"every GPU write enqueued by this and earlier steps has completed\". The output is ready when `AsyncOutput.copy_event` fires.\n\nIn MRV2, `sample_tokens` records that event before `speculator.propose()` (\"so that it can overlap with speculator proposal\"). So the drafter of that step can still be writing KV into blocks the scheduler has just freed. A KV connector that writes off the compute stream (NIXL over RDMA) can then land a transfer in those blocks, and the drafter overwrites it. The same early output lets a producer send a step's blocks before the drafter has written them (#62346).\n\nThis PR makes the step output wait for the drafter on both sides. When a speculator runs and the connector needs step completion, `AsyncOutput.wait_for_stream` makes the copy stream wait for the main stream after the drafter and re-records `copy_event`. That restores the invariant the scheduler and the connector rely on. It came up in review of #60843 (comment by @schopde-nvidia), where it was agreed to fix it in the scheduler path rather than in the connector. The current shape is @njhill's commit on top, which also folds in #62346.\n\n## Claims\n\n- Covers every block the scheduler frees on its own fence:\n  - finish, abort and preemption (`_free_request_blocks`);\n  - CoW retentions;\n  - deferred loads;\n  - both async and sync scheduling. With sync scheduling the free is immediate, so the window was wider.\n- Eligibility is per connector, `KVConnectorBase_V1.has_unordered_loads`: whether the connector may load KV into blocks without ordering the writes after GPU work already on the compute stream.\n  - The base class defaults to the consumer role.\n  - NIXL also returns true with `bidirectional_kv_xfer`, since a bidirectional producer receives D->P pulls into its own blocks.\n  - `MultiConnector` returns `any` over its children, so a bidirectional NIXL child is covered.\n  - `OffloadingConnector` returns false: its loads wait for the compute stream, so it does not pay for the fence.\n- The worker fences when `requires_kv_delivery or has_unordered_loads`. The scheduler defers block frees for consumers and for connectors with unordered loads, so the two agree.\n- Unchanged elsewhere: nodes whose connector neither delivers nor loads out of order, and runners without a speculator. ngram/suffix speculators write no KV but are covered too, since the check is `speculator is not None`.\n- Cost, only with a speculator on those connectors: each step's output also waits for that step's drafter. I expect a GPU bubble only where CPU scheduling time exceeds the forward time. Not yet measured on this revision.\n\n## Alternative considered\n\nFencing frees one step later when a drafter exists, as the CoW path does with `sched_step_seq + 1`. The drafter of step N is enqueued before forward N+1, so copy_event of N+1 covers it.\n\nI didn't go with it for two reasons:\n- Under `defer_block_free`, the scheduler skips preemption victims whose blocks are still fenced. Empty steps advance neither `sched_step_seq` nor `processed_step_seq`. So a state where every running request needs a fenced block can schedule nothing and never drain, and there is no idle drain to break it.\n- It would also have to change every fence site separately.\n\n## Validation\n\n- `tests/v1/worker/test_async_output_drafter_fence.py` (GPU). Long work stands in for the drafter, enqueued after the output copy. After `wait_for_stream`, `get_output` must not return before that work completes; this is checked with `Event.query()` before anything else synchronizes.\n- `tests/v1/kv_connector/unit/test_multi_connector.py` covers `has_unordered_loads` on `MultiConnector`, including a bidirectional NIXL child.\n- Rebased on main at 281bfa5e31. `test_async_output_drafter_fence.py`, `test_config.py` and `test_multi_connector.py`: 79 passed. The four failures also fail on unmodified main on a single-GPU machine without Ray: two `test_kv_connector` cases (world size 4) and two `MultiConnector` engine tests.\n- On hardware, with the earlier revision (a separate `drafter_done` event waited on at the same point): 2x GB10 P/D (Qwen3.8-27B NVFP4, MTP k=3, host-pinned KV from #60843, pool sized to force preemption). A tracer froze each preempted request's last drafter event and checked it at every pull that landed in its blocks.\n  - With async scheduling: 705 preemptions, 42 blocks recycled into pulls.\n  - With `--no-async-scheduling`: 616 preemptions, 43 blocks.\n  - In both runs, none of those pulls arrived while the drafter was in flight, so the window exists in the code but was not hit by that workload.\n  - @gitbisector's runs on #60843 saw the window open in 20/20 preemption frees, with intact checksums: on that model the stale drafter only writes the MTP layer's slot. A layout where the drafter shares KV with target layers is not covered by those runs.\n\nAI-assisted (Claude Code), reviewed by me.\n",
+    "author": "aijanai",
+    "url": "https://github.com/vllm-project/vllm/pull/69905",
+    "labels": [
+     "ready",
+     "kv-connector",
+     "mrv2",
+     "scheduler",
+     "nixl"
+    ],
+    "files": [
+     "tests/v1/kv_connector/unit/test_multi_connector.py",
+     "tests/v1/worker/test_async_output_drafter_fence.py",
+     "vllm/distributed/kv_transfer/kv_connector/v1/base.py",
+     "vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py",
+     "vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py",
+     "vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py",
+     "vllm/v1/core/sched/scheduler.py",
+     "vllm/v1/worker/gpu/async_utils.py",
+     "vllm/v1/worker/gpu/kv_connector.py",
+     "vllm/v1/worker/gpu/model_runner.py"
+    ],
+    "files_truncated": false,
+    "additions": 131,
+    "deletions": 3,
+    "merged_at": "2026-12-05T22:40:57Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix race where step output returns before drafter KV writes, causing block reuse corruption with KV connectors.",
+    "impact": 4,
+    "impact_why": "Silent wrong outputs possible in speculative decoding with KV connectors; race is real but conditional.",
+    "reach": 3,
+    "reach_why": "Affects MRV2 deployments using speculators and NIXL/bidirectional KV connectors; not all inference.",
+    "lesson": 4,
+    "lesson_why": "Shows need to fence all async GPU work before freeing blocks and ordering connector writes on streams.",
+    "silent_wrong_output": true
+   },
+   "total": 3.7,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 5,
+   "pr": {
+    "repo": "vllm-project/vllm",
+    "number": 72025,
+    "title": "[Bugfix][Multimodal] Normalize direct image inputs consistently",
+    "body": "### Motivation\n\nLoaded images are normalized to RGB in `ImageMediaIO` before they reach the parser. Direct in-memory images are normalized in `MultiModalDataParser._parse_image_data`, but only when they are `PIL.Image` objects. The other forms diverge:\n\n- an RGBA `np.ndarray` keeps four channels and reaches the HF processor in a layout most image processors do not accept;\n- any 3-D tensor is classified as an embeddings batch by `MultiModalDataParser.is_embeddings` before the image branch runs. A uint8 HWC tensor never reaches that branch, so it is parsed as `(num_images, num_tokens, hidden)`.\n\n**Root cause.** The normalization is keyed on the input type rather than on the contract. `#47566` added it for PIL only; ndarray and tensor inputs were never included. For tensors, `is_embeddings` uses `ndim == 3` alone, which cannot distinguish an HWC image from an embeddings batch even though `uint8` can.\n\n### Modifications\n\n- `vllm/multimodal/parse.py`: add `_normalize_image_array`, `_normalize_torch_image` and `_normalize_image_item`. They apply the PIL rule — composite transparency over the default background, convert to RGB — to uint8 arrays and CPU uint8 HWC tensors. Three-channel inputs are returned unchanged, so the zero-copy path is preserved. `_is_image_tensor` routes CPU uint8 HWC tensors (last dimension 1-4) to the image parser ahead of the embeddings classification.\n- `tests/multimodal/test_parse.py`: tensor normalization, zero-copy identity, the dispatch boundary (uint8 tensor → `ImageProcessorItems`, float tensor → `ImageEmbeddingItems`), and a four-form parity test (PIL / ndarray / tensor / MediaIO on the same RGBA image).\n- `docs/features/multimodal_inputs.md`: state the in-memory normalization rule.\n\n### Result\n\nSame RGBA image, three input forms, before and after the change:\n\n```text\n# before\nPIL      -> ImageProcessorItems    (6, 8, 3)\nndarray  -> ImageProcessorItems    (6, 8, 4)\ntensor   -> ImageEmbeddingItems    (8, 4)\n\n# after\nPIL      -> ImageProcessorItems    (6, 8, 3)\nndarray  -> ImageProcessorItems    (6, 8, 3)\ntensor   -> ImageProcessorItems    (6, 8, 3)\n```\n\n**Tests.** Red-then-green on the same commit, implementation change reverted:\n\n```text\n# tests/multimodal/test_parse.py\n# -k \"normalizes_array_to_rgb or normalizes_tensor_to_rgb or preserves_rgb_tensor or tensor_dispatch or forms_agree\"\n# vllm/multimodal/parse.py checked out to 32befcbd\n9 failed, 56 deselected, 1 warning in 0.10s\n\n# with the change\n9 passed, 56 deselected, 1 warning in 0.06s\n```\n\nFull file:\n\n```text\ntests/multimodal/test_parse.py\n1 failed, 64 passed, 1 warning in 4.77s\n```\n\nThe failure is `test_cached_audio_items_preserve_positions_during_resampling`, which raises `ImportError: Please install vllm[bench] for bench support`. That extra is not installed in this environment; reverting the change and re-running the same test fails identically.\n\nBoth changed files pass `ruff check` and need no `ruff format` changes.\n\n**CI coverage.** `tests/multimodal` is a source path in `.buildkite/test_areas/misc.yaml`, so this file is collected by that step.\n\nNot tested: a full `vllm serve` run with a multimodal model. The tests drive `MultiModalDataParser` directly, so they cover the parse contract but not the request-level integration above it.\n\n### Details\n\n**Scope.** Behaviour changes only for direct `uint8` arrays and CPU `uint8` HWC tensors. PIL inputs, loaded media, video and audio parsing, and embeddings validation are unchanged. Float and device-resident tensors keep the embeddings path because the parser does not copy data between devices. `image_mode` remains a decode-time setting: a deployment configured with `image_mode=None` still preserves alpha for loaded media only, while in-memory inputs are always normalized to RGB.\n\n**Output unchanged for valid RGB inputs.** Three-channel arrays and tensors are returned without a copy, and the parity test asserts that PIL, ndarray, tensor and MediaIO produce identical pixels for the same RGBA image. No model accuracy evaluation was run.\n\n**Trade-off.** Images that need conversion (1, 2 or 4 channels) pay one copy, which the PIL path already does. The dispatch change reclassifies uint8 3-D tensors as images; the guard is deliberately narrow (CPU, uint8, last dimension 1-4) so no float or device tensor changes path. A caller that used a uint8 tensor as embeddings input would now get an image, but uint8 embeddings are not a valid input.\n\n**Duplicate check.** PR #47566 added the PIL-only normalization; #68367 touched the adjacent negative-stride list. #69353 (open) converts NumPy and tensor images inside individual vLLM-owned processors; it does not touch `vllm/multimodal/parse.py`, and a single 3-D tensor is routed to the embeddings parser before any processor runs. This PR fixes the parse layer: channel normalization and the uint8 HWC dispatch.\n\n<details>\n<summary> Pull Request Checklist </summary>\n\n- [x] I used vLLM's `/pr-checklist` skill.\n- [x] AI assistance was used during the creation of this PR.\n\n- [x] **Design Fit:** Extends the normalization rule `#47566` added, with the same helper (`convert_image_mode`) and the same default background. No new abstraction; one function in a non-core parser.\n- [x] **Testing and Validation:** Five new/updated tests, red-then-green on the same commit with the implementation reverted; parity across PIL, ndarray, tensor and MediaIO. The environment gap is stated above.\n- [x] **Code Quality and Style:** `ruff check` and `ruff format` clean on the changed files; docs updated in the same PR.\n- [x] **Pull Request Contents:** Root cause, before/after behaviour, scope, trade-off and duplicate check are stated above.\n</details>\n",
+    "author": "Woolgathererer",
+    "url": "https://github.com/vllm-project/vllm/pull/72025",
+    "labels": [
+     "bug",
+     "documentation",
+     "multi-modality"
+    ],
+    "files": [
+     "tests/multimodal/test_parse.py",
+     "vllm/multimodal/parse.py"
+    ],
+    "files_truncated": false,
+    "additions": 168,
+    "deletions": 7,
+    "merged_at": "2026-12-05T10:38:20Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fixed inconsistent normalization for in-memory image arrays/tensors in vLLM multimodal parsing.",
+    "impact": 4,
+    "impact_why": "Silent wrong output for uint8 HWC tensors and errors for RGBA arrays; direct image inputs are common.",
+    "reach": 3,
+    "reach_why": "Affects all multimodal inference with direct array/tensor image inputs, but not the typical PIL/file path.",
+    "lesson": 4,
+    "lesson_why": "Dispatch on ndim alone misclassifies uint8 HWC tensors as embeddings; teaches dtype and shape heuristics.",
+    "silent_wrong_output": true
+   },
+   "total": 3.7,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 6,
+   "pr": {
+    "repo": "NVIDIA/Megatron-LM",
+    "number": 9689,
+    "title": "Fixed-shape, sync-free MTP commit pass on graphed decode-only steps",
+    "body": "## What\n\nBefore each draft loop, the MTP commit pass refreshes the MTP draft KV for the drafts that the previous step accepted. Today it packs a variable number of rows per request, one per accepted draft. That needs the accepted counts on the host, which costs a host sync. It also gives the forward a shape that changes every step.\n\nOn graphed decode-only steps, this PR gives every request a fixed `num_speculative_tokens` rows instead:\n- request `r`'s slot `j` reads main row `r * (num_spec + 1) + j`;\n- slots past the request's accepted count, and padding requests, write the dummy block.\n\nThe new Triton kernel `mtp_commit_step_metadata` stages the write maps and MHA metadata from the accepted counts already on the GPU, in one launch. As a result:\n- the commit pass needs no host sync;\n- its shape depends only on the padded request count;\n- the uniform layout takes the decode attention kernel (`is_decode_only` holds during the pass, via `MTPForwardMode.COMMIT_GRAPHED`).\n\nThe pass calls `LanguageModule.compute_mtp_single_step` with `compute_logits=False`, which runs only the MTP layer and skips the output layer, because the pass only needs the KV append.\n\nThe KV writes are the same as the varlen pass's. The engine coverage test from 1/3 and the new unit tests check the layout and the metadata.\n\nThese keep the existing varlen pass:\n- mixed, prefill and eager steps;\n- models with fewer draft depths than speculative tokens;\n- EP dummy ranks.\n\nThe forward itself still runs eagerly in this PR; 3/3 replays it as a CUDA graph.\n\nSplit out of #8542 (2/3). **Depends on** #9688 (1/3). This PR targets `main`, so until 1/3 merges its diff also includes that commit; only the top commit is new.\n\n## Performance\n\nSetup: an internal hybrid Mamba/attention MoE model with MTP, 3 speculative tokens, BF16, on one 4-GPU GB300 node (DP4, expert TP4). CUDA graphs, async scheduling and FlashInfer sampling are on. Prompts are GPQA questions. \"Fixed batch\" means a constant batch with `ignore_eos`; \"natural\" means requests end at EOS. Step = median per-request interval between streamed chunks, which is one engine step. Each tree was benchmarked back to back on the same node. The PR 2 tree was run twice, and the spread between those two runs (0–2.6%, median ~1%) is the noise estimate.\n\nDecode step p50 (ms), MTP on. The \"this PR\" column is run 1 / repeat:\n\n| workload | batch | main | 1/3 | this PR | vs main | vs 1/3 |\n|---|---|---|---|---|---|---|\n| sampled, fixed batch | 8 | 16.41 | 15.35 | 11.65 / 11.80 | -28.5% | -23.6% |\n| sampled, fixed batch | 32 | 19.62 | 18.93 | 15.59 / 15.68 | -20.3% | -17.4% |\n| sampled, fixed batch | 128 | 24.22 | 23.43 | 20.22 / 20.22 | -16.5% | -13.7% |\n| sampled, fixed batch | 256 | 30.54 | 30.18 | 26.72 / 27.19 | -11.7% | -10.7% |\n| greedy, fixed batch | 8 | 15.88 | 15.26 | 12.08 / 11.77 | -24.9% | -21.9% |\n| greedy, fixed batch | 32 | 19.95 | 19.57 | 15.79 / 15.87 | -20.7% | -19.1% |\n| greedy, fixed batch | 128 | 24.85 | 23.57 | 20.40 / 20.41 | -17.9% | -13.4% |\n| greedy, fixed batch | 256 | 30.94 | 30.05 | 27.35 / 27.45 | -11.4% | -8.8% |\n| sampled, natural | 32 | 17.89 | 17.52 | 13.91 / 13.55 | -23.3% | -21.6% |\n| sampled, natural | 256 | 29.06 | 28.33 | 25.05 / 24.75 | -14.3% | -12.1% |\n| greedy, natural | 32 | 18.10 | 17.28 | 13.72 / 13.50 | -24.8% | -21.2% |\n| greedy, natural | 256 | 28.85 | 27.78 | 24.69 / 24.15 | -15.4% | -12.1% |\n\n- Output tok/s/GPU on main → this PR:\n  - sampled, fixed batch: 1172 → 1490 at batch 32 (+27%), 5566 → 6361 at batch 256 (+14%);\n  - greedy, fixed batch: 1358 → 1768 at batch 32 (+30%), 6800 → 7730 at batch 256 (+14%).\n- Draft acceptance (tokens per step) is unchanged within noise.\n- The gain is largest at small batches, where the removed host sync and the varlen commit pass make up a larger share of the step.\n\n## Tests\n\n- `test_mtp_utils.py`: new tests for `mtp_commit_step_metadata` (layout, dummy-block routing, MHA metadata). 145 passed, vs 102 on 1/3 and 67 on main.\n- `test_mtp_kv_cache_controller.py`: new tests for which pass a step takes. 100 passed, vs 97.\n- `test_dynamic_context.py -k \"decode_only or mtp\"`: `is_decode_only` during the commit pass. 10 passed, vs 8.\n- `test_mtp_terminal_boundaries.py`: 18 passed, the same as main.\n- Engine MTP suites: all pass, the same as `main`: `test_dynamic_engine_parallel_and_chunked_prefill.py -k mtp` 26 passed, `test_dynamic_engine.py -k \"mtp or specul\"` 78 passed / 1 skipped, `test_mtp_pairwise.py` 21 passed / 1 skipped (4 GPUs; the skips need `torch_memory_saver` or 8 GPUs and are skipped on `main` too).\n\n## Code provenance\n\nNo external code.\n\n## Update: tiled commit-pass metadata kernel and an idle expert-parallel rank fix\n\nTwo commits on top of the previous head:\n\n### 1. Tile the commit-pass metadata kernel so it scales with the batch\n\n`_mtp_commit_step_metadata_kernel` used to run a single Triton program over the whole batch (`grid (1,)`, `BLOCK_R = next_power_of_2(padded_count)`). This is the same pattern as the draft-step metadata kernel fixed in #9688. At large request counts it was slower than an eager PyTorch reference. It now uses the #9688 approach:\n- a 2D grid of bounded block-table tiles;\n- a chunked running scan for the cumulative lengths;\n- a launch config cached per `(padded_count, columns, slots)`.\n\nMeasured on GB300 per call (warm, median of 7). 'Graph' is the GPU time of one call replayed inside a CUDA graph. Outputs are bit-exact against the eager reference at all 183 measured shapes. The 8192-request shapes with 2–8 slots were not measured.\n\n| requests | slots | block-table cols | eager reference | before | after | before (graph) | after (graph) |\n|---:|---:|---:|---:|---:|---:|---:|---:|\n| 256 | 3 | 130 | 552 µs | 56.8 µs | 19.3 µs | 58.4 µs | 6.1 µs |\n| 1024 | 1 | 130 | 551 µs | 391 µs | 19.7 µs | 393 µs | 6.2 µs |\n| 2048 | 3 | 130 | 551 µs | 982 µs | 19.8 µs | 984 µs | 8.2 µs |\n| 4096 | 3 | 130 | 552 µs | 1585 µs | 19.2 µs | 1587 µs | 10.3 µs |\n| 8192 | 1 | 130 | 552 µs | 3622 µs | 19.6 µs | 3624 µs | 16.5 µs |\n\n`test_mtp_utils.py` gains large-shape tests (up to 8192 requests, slots 1/3/4/12) against a vectorized reference, plus a check that the vectorized reference matches the existing explicit one.\n\n### 2. Run the fixed-shape dummy commit pass on idle expert-parallel ranks\n\nOn a CUDA-graphed decode-only step, ranks with requests run the fixed-shape commit pass over `padded_count * num_speculative_tokens` rows. An idle expert-parallel rank still ran the one-row dummy commit forward. The MoE all-to-alls therefore saw different token counts on different ranks and deadlocked.\n\nIdle ranks now make the same `_mtp_commit_graphed_this_step` decision. When it holds, they run `_mtp_dummy_commit_graphed_forward`, which is the same-shape commit forward with every row on the dummy block.\n\nTesting note: the regression test is `test_mtp_cuda_graph_inference.py::TestMtpKvCacheIdleExpertParallelRank::test_idle_rank_matches_active_rank_with_cuda_graphs`. It needs at least 2 GPUs (it was run on 4); on 1 GPU it is skipped.\n\n### Validation (GB300, 4 GPUs)\n\n| Suite | ranks | this update | previous head |\n|---|---:|---|---|\n| idle-rank CUDA-graph test | 4 | 2 passed | hangs (per-test timeout) |\n| `test_mtp_cuda_graph_inference.py` | 4 | 91 passed | 89 passed (hanging test excluded) |\n| `test_mtp_utils.py` | 1 | 159 passed | 149 passed |\n| `test_mtp_kv_cache_controller.py` | 1 | 100 passed | 100 passed |\n| `test_text_generation_controller.py` | 4 | 183 passed, 4 skipped | same |\n| `test_dynamic_context.py` | 4 | 179 passed, 1 skipped | same |\n| `test_dynamic_engine.py -k \"mtp or specul\"` | 1 | 78 passed, 1 skipped | same |\n| `test_dynamic_engine_parallel_and_chunked_prefill.py -k mtp` | 4 | 26 passed | same |\n| `test_mtp_pairwise.py` | 4 | 21 passed, 1 skipped | same |\n| `test_mtp_terminal_boundaries.py` | 1 | 18 passed | same |\n\n## Update: per-request row map in the fixed-shape commit pass\n\nWith async scheduling, compaction reorders the pending forward's logits into survivor order but leaves its hidden states and input tokens in the forward's own row order. The eager commit pass reads those rows through `token_row_indices`. The fixed-shape (graphed) pass now does the same.\n\n**The fix:**\n- `_mtp_commit_pass_graphed` takes `token_row_indices` and gathers `gathered_hidden` and `token_to_input_ids` through it.\n- The gather runs on the GPU before the replay, so the pass stays sync-free and the captured shape is unchanged.\n- Without this, after a request ahead of a survivor finished, the survivor's accepted-draft KV was rebuilt from the finished request's rows.\n\n**New test:** `TestGraphedCommitPass::test_async_compaction_reads_each_request_from_its_own_forward_rows` runs a compacted batch through the graphed path. It fails without the fix and passes with it.\n\n**Tests (GB300, 4 GPUs):**\n\n| Suite | Result |\n|---|---|\n| `test_mtp_kv_cache_controller.py` | 102 passed (100 before, plus the eager and graphed row-map tests) |\n| `test_mtp_utils.py` | 159 passed |\n| `test_text_generation_controller.py` (4 ranks) | 183 passed, 4 skipped |\n| `test_dynamic_context.py` (4 ranks) | 181 passed, 1 skipped (needs 8 ranks) |\n| `test_dynamic_engine.py -k \"mtp or specul\"` | 79 passed, 1 skipped |\n| `test_dynamic_engine_parallel_and_chunked_prefill.py -k mtp` (4 ranks) | 26 passed |\n| `test_mtp_pairwise.py` (4 ranks) | 21 passed, 1 skipped |\n| `test_mtp_terminal_boundaries.py` | 18 passed |\n| `test_mtp_cuda_graph_inference.py` (4 ranks) | 91 passed |\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n",
+    "author": "santhnm2",
+    "url": "https://github.com/NVIDIA/Megatron-LM/pull/9689",
+    "labels": [
+     "Approved"
+    ],
+    "files": [
+     "megatron/core/inference/contexts/dynamic_context.py",
+     "megatron/core/inference/contexts/mtp_context_mixin.py",
+     "megatron/core/inference/contexts/mtp_metadata.py",
+     "megatron/core/inference/text_generation_controllers/mtp_controller_mixin.py",
+     "megatron/core/inference/text_generation_controllers/mtp_utils_triton.py",
+     "megatron/core/models/common/language_module/language_module.py",
+     "tests/unit_tests/determinism/kernels/manifest.py",
+     "tests/unit_tests/determinism/kernels/test_mtp_commit_metadata.py",
+     "tests/unit_tests/inference/contexts/test_dynamic_context.py",
+     "tests/unit_tests/inference/engines/test_dynamic_engine_parallel_and_chunked_prefill.py",
+     "tests/unit_tests/inference/text_generation_controllers/test_mtp_kv_cache_controller.py",
+     "tests/unit_tests/inference/text_generation_controllers/test_mtp_utils.py"
+    ],
+    "files_truncated": false,
+    "additions": 1759,
+    "deletions": 35,
+    "merged_at": "2026-12-05T07:50:57Z"
+   },
+   "score": {
+    "kind": "performance",
+    "one_liner": "MTP commit pass now uses fixed-shape, sync-free Triton kernel, cutting decode step latency 11-28%.",
+    "impact": 4,
+    "impact_why": "Removes host sync and varlen shapes, giving 11-28% faster decode steps.",
+    "reach": 3,
+    "reach_why": "Affects Megatron-LM users enabling MTP speculative decoding.",
+    "lesson": 4,
+    "lesson_why": "Triton kernels should use tiled grids and chunked scans to scale with batch.",
+    "silent_wrong_output": false
+   },
+   "total": 3.7,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 7,
+   "pr": {
+    "repo": "vllm-project/vllm",
+    "number": 67510,
+    "title": "[Perf][HiSparse] Token-sharded sparse-MLA prefill under TP",
+    "body": "> [!NOTE]\n> Description updated by a maintainer to match the final diff. The original description is archived at the bottom.\n\n## Summary\n\nEnables sparse-MLA ShardQ (`sparse_mla_shard_q`: token-sharded prefill under TP) when HiSparse host-backed KV is active. Previously ShardQ was disabled under HiSparse. No new config option.\n\n- **Backends:** every backend that supports ShardQ now also runs it with HiSparse: FlashMLA sparse (including HY V4), FlashInfer sparse (SM100, SM90, FA4) and FlashAttention sparse MLA.\n- **HiSparse staging:** prefill staging takes the batch offset of its first request from the staging plan (`HiSparsePrefillStagingPlan.first_request`). ShardQ's narrowed metadata shares the plan with the full batch, so staging and request-id rebasing stay aligned.\n- **FlashMLA:** ShardQ's local call reuses the full batch's `fp8_use_mixed_batch`. Under HiSparse that is the separate BF16 prefill path, narrowed to the rank's tokens over the full batch's chunks. Its padded prefill workspaces are flat, sized by element count and viewed per call, so they don't grow beyond what one rank's token shard with every head needs.\n- **FlashInfer SM90:** the ShardQ-local metadata gets its `prefill_state`.\n- **Decode boundary:** `build_shardq_split` uses `max_decode_query_len`, matching the sparse-MLA builders. This also applies to ShardQ without HiSparse, for drafters that reserve extra query slots. Under HiSparse, a step with non-uniform decode lengths skips ShardQ, since FlashMLA's builder requires uniform decodes.\n- SP ShardQ (`sparse_mla_shard_q_mode=\"fuse_sp\"`) stays disabled under HiSparse.\n\n### Performance (measured at `3095885f41`)\n\n`vllm serve` + `vllm bench serve` (random dataset, `--ignore-eos --seed 42`, `num-prompts = 2 × concurrency`), HiSparse on (`HiSparseConnector`, 128 GiB host pool), TP8. Same tree, back to back, server restarted for every point; OFF adds `--attention-config '{\"sparse_mla_shard_q\": false}'`. ShardQ engaged only in ON runs, and every run stayed GPU-resident in both variants.\n\n**8×B200, GLM-5.3-NVFP4, FlashInfer sparse (`fp8_e4m3` KV cache):**\n\n| ISL/OSL, concurrency | TTFT mean OFF → ON (ms) | TPOT mean OFF → ON (ms) | output tok/s OFF → ON |\n|---|---|---|---|\n| 32K/512, c=1 | 1250 → 886 (−29%) | 6.36 → 6.34 | 113.8 → 124.1 (+9%) |\n| 32K/512, c=4 | 3132 → 2164 (−31%) | 10.25 → 9.39 | 244.3 → 293.5 (+20%) |\n| 32K/512, c=16 | 7631 → 5207 (−32%) | 30.19 → 23.78 | 354.2 → 470.1 (+33%) |\n| 16K/1K, c=64 | 10394 → 7371 (−29%) | 38.56 → 32.10 | 1310.1 → 1622.2 (+24%) |\n| 1K/512, c=64 (2 runs) | 989/987 → 987/987 | 16.08/15.97 → 16.02/16.20 | 3553/3577 → 3567/3532 |\n\nGPU+host KV capacity: about 1.8% lower with ShardQ (1,764,231 → 1,732,923 tokens at max-model-len 34304).\n\n**8×H200, DeepSeek-V3.2 (128 heads), FlashMLA sparse (`fp8_ds_mla` KV cache):**\n\n| ISL/OSL, concurrency | TTFT mean OFF → ON (ms) | TPOT mean OFF → ON (ms) | output tok/s OFF → ON |\n|---|---|---|---|\n| 32K/512, c=1 | 3241 → 2481 (−23%) | 11.13 → 11.12 | 57.3 → 62.7 (+9%) |\n| 32K/512, c=4 | 7937 → 6084 (−23%) | 20.76 → 18.73 | 110.2 → 130.5 (+18%) |\n| 32K/512, c=16 | 17651 → 13261 (−25%) | 77.80 → 63.54 | 142.2 → 178.3 (+25%) |\n| 16K/1K, c=64 | 23638 → 20212 (−14%) | 103.55 → 93.23 | 502.9 → 563.3 (+12%) |\n| 1K/512, c=64 (3 runs) | 1952/2031/1954 → 2122/2144/1961 | 34.93/34.57/34.68 → 34.48/34.69/34.37 | 1651/1660/1662 → 1656/1645/1675 |\n\nGPU KV cache memory: 54.61 → 54.27 GiB with ShardQ. At 1K/512, no request exceeds `index_topk` (2048), so ShardQ does not engage. Median TTFT is identical (about 1447 ms) and the mean differences are run-to-run noise.\n\n### Accuracy (measured at `3095885f41`)\n\nGSM8K, full test set (1319), 25-shot so every prompt (about 3.2K–5K tokens) exceeds `index_topk` and ShardQ engages, greedy, lm-eval `local-completions`. HiSparse ran with a deliberately small GPU KV cache, so both variants offloaded to the host pool (GPU pool at about 100%, nonzero hot-buffer misses and host-to-device traffic in the HiSparse stats).\n\n| setup | GPU KV cache | `sparse_mla_shard_q` off | on |\n|---|---|---|---|\n| 8×B200, GLM-5.3-NVFP4, FlashInfer sparse | 10 GiB (120K tokens vs ~271K demand) | 0.9174 ± 0.0076 | 0.9189 ± 0.0075 |\n| 8×H200, DeepSeek-V3.2, FlashMLA sparse | 4 GiB (50K tokens vs ~288K demand) | 0.9553 ± 0.0057 | 0.9545 ± 0.0057 |\n\nFlexible-extract exact match; strict-match is within 0.002 of it. No request failed.\n\nThe current head is covered by the validation below.\n\n### Validation\n\nKernel and unit tests, H200, at `bb303e22e8`:\n\n```bash\npytest tests/v1/attention/test_shardq.py                    # 2 GPUs: 63 passed\npytest tests/v1/attention/test_sparse_mla_backends.py \\\n  -k \"hisparse or shardq or localize or bf16_flash_mla or flashmla or flashinfer or flashattn or hy_v4\"\n                                                             # 458 passed, 1517 skipped\n```\n\n`test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout` and `test_bf16_flash_mla_kernel_limits_non_shardq_head_width` (FlashMLA and HY V4 with sink) call the real FlashMLA kernel through the wrappers and compare exactly.\n\nEnd-to-end, ShardQ on vs off with HiSparse (H200 rows at `bb303e22e8`, B200 rows at `3095885f41`):\n- **Setup:** TP2, tiny random-weight models, greedy, mixed long and short prompts.\n- **Forcing host staging:** prefix caching on, plus a second wave whose prefixes are served from the HiSparse host pool.\n\n| backend | GPU | model / KV cache | ShardQ steps (per rank) | ShardQ-local host stagings (with decodes) | `check_logprobs_close` |\n|---|---|---|---:|---:|---|\n| FlashMLA sparse | H200 | DeepSeek V3.2 / `fp8_ds_mla` | 6 | 12 (6) | passed |\n| FlashMLA sparse, HY V4 | H200 | HY V4 with sink / `fp8_ds_mla` | 6 | 12 (6) | passed, greedy identical |\n| FlashAttention sparse MLA | H200 | DeepSeek V3.2 / BF16 | 6 | 4 (2) | passed |\n| FlashInfer sparse | B200 | DeepSeek V3.2 / `fp8_e4m3` | 5 | 2 (2) | passed |\n| FlashAttention sparse MLA FA4 | B200 | DeepSeek V3.2 / BF16 | 5 | 2 (2) | passed |\n| FlashInfer sparse SM90 | H200 | GLM-5.3-Flash (NoPE) / `fp8` | 5–12 | not reached* | passed, greedy identical |\n\n\\* GLM-5.3-Flash kept every context page GPU-resident in all runs (down to a 48-block pool with a flush wave), so its staged branch did not run. That branch calls the same `stage_prefill_rows` covered by the other rows.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---\n---\n\n# Archived: original description\n\n> [!WARNING]\n> Everything below is the author's original description, kept unchanged for reference. Parts of it describe earlier revisions and no longer match the final diff. The current description is above.\n\n<details>\n<summary>Show the original description</summary>\n\n<!-- markdownlint-disable -->\n\n## Summary\n\nThis PR enables attention-level ShardQ for eligible FlashMLA sparse-MLA prefill when HiSparse host-backed KV is active. It does not enable model-level residual sequence parallelism under HiSparse: upstream #68074 decouples that path from ShardQ and explicitly disables it when `hisparse_config` is set. This PR leaves that gate unchanged and adds no new config knob.\n\nIt also disables upstream's opt-in `fuse_sp` mode under HiSparse through the existing `use_sp_shardq` gate. `fuse_sp` keeps sequence-parallel projection shards and requires DP > 1; that combination has not been validated with host-backed KV.\n\nOn my 8xH20 GLM-5.3-W4AFP8 setup, against the same-tree HiSparse ShardQ-off baseline, I measure three configurations: **A** = HiSparse off, **B** = HiSparse on with ShardQ off, and **C** = HiSparse on with attention ShardQ on.\n\n- TTFT is **14% lower at 44K**, **27% lower at 128K**, and **20% lower on the controlled mixed shared-prefix workload**.\n- TPOT is **3-16% lower** at 44K c4/c8/c16, 128K c4 and mixed; 44K c1 is +1.3% mean (+8.6% P99) and 128K c1 is unchanged.\n- Output throughput is **4-27% higher** across the matrix.\n- At 1K c32/512, HiSparse on with attention ShardQ is at parity with HiSparse on without it (TTFT 1.0% lower).\n- GSM8K-200: HiSparse off **0.930**, HiSparse on with ShardQ off **0.910**, HiSparse on with ShardQ on **0.900**.\n\nThe branch is rebased onto current main. Beyond the original ShardQ work, the only new runtime change is a small guard that keeps upstream's `fuse_sp` mode disabled under HiSparse; the rest of the rebase is test updates.\n\nAn earlier measurement on an older base and build showed larger TTFT reductions (35%/42%/44%). The current source build makes the HiSparse ShardQ-off baseline about 25% faster at long context, while the HiSparse-with-ShardQ numbers are unchanged, so those earlier percentages are superseded by the tables below.\n\n## Scope\n\n**In scope**\n\n- FlashMLA sparse + HiSparse host-backed KV + `fp8_ds_mla` + TP > 1. `nvfp4_ds_mla` is not validated for this HiSparse+ShardQ path.\n- attention-level ShardQ: each TP rank prefills its token shard with all query heads\n- HiSparse prefill staging, metadata and `shardq_num_decodes` alignment\n- workspace sizing, per-call head slicing, `is_shardq_local` output routing\n- HiSparse decode-boundary alignment with ShardQ's speculative-verification boundary\n- focused tests, CI selection and documentation for the above\n\n**Out of scope**\n\n- model-level residual sequence parallelism under HiSparse. #68074 currently disables it; enabling that combination needs its own validation and is left as a follow-up.\n- `fuse_sp` under HiSparse. Upstream #66041 has no HiSparse guard; the existing `use_sp_shardq` gate now disables it.\n- HiSparse + DCP or HiSparse + PCP\n- `nvfp4_ds_mla` under HiSparse+ShardQ. The HiSparse prefill gather is fp8-specific; this path is not validated.\n- non-quantized KV caches, FlashInfer sparse MLA, ROCm\n- HY V4's sink-aware HiSparse+ShardQ combination (it keeps ordinary ShardQ but opts out of this combination)\n- new config fields, KV-connector changes, or `model.py` behavior changes\n\n| area | changed by this PR |\n|---|---|\n| attention backend, metadata, staging, workspace | yes |\n| `vllm/models/deepseek_v32/nvidia/model.py` / residual SP gate | no |\n| `fuse_sp` eligibility under HiSparse | yes (disabled by existing gate) |\n| HiSparse connector / host pool | no |\n| DCP / PCP | no |\n\n## Rebase and upstream interaction\n\nThis head is rebased onto `1da077fd14`; the diff is limited to the attention backend, metadata/staging, tests and docs.\n\nThe latest main includes #66041 (`sparse_mla_shard_q_mode` / `fuse_sp`). `fuse_sp` can become reachable after this PR unlocks ShardQ under HiSparse, but it was not validated with host-backed KV. The existing `use_sp_shardq` check in `DeepseekV32Attention` now requires `hisparse_config is None`, so HiSparse keeps the default attention-level ShardQ path. No new config field is added.\n\nThe rebase also needed a test-only update for a new `vllm_config.compilation_config` dependency; there is no runtime behavior change from it.\n\n#68074 remains unchanged: `DeepseekV32Model.use_residual_sequence_parallel` contains `attention_config.hisparse_config is None`, so model-level residual SP stays off under HiSparse regardless of this PR.\n\nUpstream #66027 adds DCP ShardQ on FlashInfer/SM100. That path remains orthogonal: this PR does not enable HiSparse + DCP, and PCP remains excluded. `supports_dcp_shardq` and `supports_shardq_with_hisparse` stay separate capability flags.\n\n## Background\n\nHiSparse previously disabled attention-level ShardQ: prefill fell back to the split-KV decode-shaped attention path while the indexer and model projections processed every token on every TP rank. This PR enables the attention-level path for the FlashMLA sparse backend with an `fp8_ds_mla` cache.\n\nDense models and FlashInfer sparse are unchanged. Non-HiSparse FlashMLA ShardQ keeps its existing attention behavior and local-head workspace sizing.\n\n## Implementation\n\n### HiSparse + ShardQ composition\n\n- `FlashMLASparseImpl` advertises `supports_shardq_with_hisparse`.\n- Each TP rank runs sparse prefill for its local token shard with all query heads.\n- HiSparse continues staging host KV rows against the full-batch prefill chunks.\n- `_localize_prefill_chunks` maps each rank's local tokens back to those full-batch chunks.\n- `shardq_num_decodes` preserves the full-batch decode-request offset after the local ShardQ metadata clears its local decode counts.\n- The model-level residual SP path is not changed by this PR and remains disabled under HiSparse.\n- `DeepseekV32Attention.use_sp_shardq` additionally requires `hisparse_config is None`, disabling `fuse_sp` under HiSparse.\n\n### Review fixes carried forward\n\n- The full-head prefill workspace is allocated only when HiSparse and ShardQ are both active. Non-HiSparse ShardQ keeps the local-head workspace size.\n- BF16 sparse-prefill kernel calls slice both `q` and `out` to the current call's padded head width, including non-ShardQ HiSparse steps. The output scratch is packed into a contiguous view before the kernel call.\n- `test_bf16_flash_mla_kernel_limits_non_shardq_head_width` drives the real `flash_mla_sparse_fwd`.\n- FP8 separate-prefill metadata carries `is_shardq_local`, so only a local ShardQ call uses `padded_out`; full-batch, PCP+DCP and other non-ShardQ calls use `compact_out`.\n- `build_shardq_split` and the FlashMLA sparse metadata builder use `max_decode_query_len(vllm_config)`, including drafter-added slots. Uniform `[4, 4, long]` batches can shard; genuinely divergent `[4, 2, long]` batches fall back.\n- HY V4 keeps ordinary ShardQ support but explicitly sets `supports_shardq_with_hisparse = False`.\n- `_prefill_num_decodes` keeps a `getattr(..., 0)` fallback for `shardq_num_decodes`. `HiSparseMLAIndexGroup` is shared with Qwen4 QSA, whose metadata has no `shardq_num_decodes`.\n- The two-GPU CI job now includes the HiSparse builder case (`-k builder_selects`).\n\nThe functional changes are confined to backend eligibility, HiSparse-local metadata/staging alignment, workspace sizing, per-call routing and decode-boundary consistency. The model-level SP implementation is not changed.\n\n## Validation\n\n### Build\n\n- Full H20 source build of this head, torch `2.14.0+cu126`, CUDA toolkit 13.0, `vllm 0.1.dev26613+g687ee7b56`.\n- The build installed flashinfer-python 0.7.6 and humming-kernels 0.1.20.\n\n### Automated and focused tests\n\nOn H20 (SM90), head `687ee7b562`:\n\n- `pytest tests/v1/attention/test_shardq.py` -> **62 passed in 237.21s**\n- `pytest tests/v1/attention/test_sparse_mla_backends.py -k hisparse` -> **71 passed, 2019 deselected in 63.00s**\n- `pytest tests/v1/attention/test_sparse_mla_backends.py -k \"hisparse or localize_prefill_chunks or is_shardq_local\"` -> **76 passed, 2014 deselected in 65.77s**\n- `pytest tests/v1/attention/test_sparse_mla_backends.py::test_bf16_flash_mla_kernel_limits_non_shardq_head_width` -> **1 passed in 4.74s**\n- `pre-commit run --files <the 12 changed files>` -> all hooks passed, including ruff, markdownlint, docstring style and mypy\n- `py_compile` and `git diff --check` -> clean\n\nThese tests cover the HiSparse builder gate, the `[4, 4, long]` / `[4, 2, long]` and drafter-slot boundaries, mixed decode+prefill metadata and local staging offsets, `is_shardq_local` routing (including a PCP+DCP control), the Qwen4 fallback, workspace widths, and the 96/128 padded-head geometry.\n\nThe real-kernel test uses the same 16-head call first with a 64-wide workspace and then with a 128-wide workspace, and compares output and LSE. The 64-wide call is the reference because the test forces the padding branch.\n\nB200/SM100 is not available locally; CI will exercise it.\n\n### H20 serving configuration\n\nA, B and C use TP8, `max_model_len=131072`, `max_num_seqs=16`, `max_num_batched_tokens=8192`, `gpu_memory_utilization=0.92`, `kv_cache_dtype=fp8_ds_mla`, `moe_backend=cutlass`, `linear_backend=cutlass`, prefix caching on, no MTP, no PCP/DCP. The 1K c32/512 point uses `max_num_seqs=64`. The HiSparse connector uses `host_pool_gib=128`, `device_buffer_size=8192`.\n\n- **A (HiSparse off):** attention ShardQ default on, model-level residual SP on.\n- **B (HiSparse on, ShardQ off):** `sparse_mla_shard_q: false`.\n- **C (HiSparse on, attention ShardQ on):** default `sparse_mla_shard_q: true`; model-level residual SP is off via #68074.\n\nIn the tables, `cN` means N concurrent requests. `1K c32/512` means 1K input tokens, 32 concurrent requests, and 512 output tokens.\n\n## Performance\n\nThe tables below were measured on head `687ee7b562` (base `1da077fd14`) with the same build and serving configuration. Mean values; TTFT/TPOT in ms. One run per point except B at 44K c1 and 128K c1, which was rerun and matched; the high-concurrency points are single-run, while their medians and P99 move in the same direction as the means.\n\n### 44K / 128K serving comparison\n\n**B** = HiSparse on with ShardQ off. **C** = HiSparse on with attention ShardQ on.\n\n| point | B TTFT | C TTFT | C vs B | B TPOT | C TPOT | C vs B | B output tok/s | C output tok/s | C vs B |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n| 44K c1 | 7045.4 | **6061.2** | **-14.0%** | 15.4 | 15.6 | +1.3% | 44.62 | **46.23** | **+3.6%** |\n| 44K c4 | 15118.1 | **13166.9** | **-12.9%** | 39.0 | **37.8** | **-3.1%** | 73.89 | **78.50** | **+6.2%** |\n| 44K c8 | 21975.5 | **18847.3** | **-14.2%** | 65.2 | **60.3** | **-7.5%** | 91.60 | **100.87** | **+10.1%** |\n| 44K c16 | 59364.0 | **50944.4** | **-14.2%** | 92.2 | **84.8** | **-8.0%** | 104.83 | **116.93** | **+11.5%** |\n| 128K c1 | 24728.0 | **18083.7** | **-26.9%** | 15.6 | 15.6 | +0.2% | 24.83 | **29.72** | **+19.7%** |\n| 128K c4 | 61602.8 | **45086.1** | **-26.8%** | 63.2 | **53.2** | **-15.7%** | 31.95 | **40.51** | **+26.8%** |\n| mixed | 9623.0 | **7659.2** | **-20.4%** | 80.0 | **73.0** | **-8.7%** | 155.93 | **170.85** | **+9.6%** |\n| 1K c32/512 | 2673.3 | **2645.3** | **-1.0%** | 56.5 | **55.7** | **-1.4%** | 518.69 | **525.75** | **+1.4%** |\n\nAll requests completed: 8/8 at 44K c1/c4, 16/16 at 44K c8/c16, 4/4 at 128K c1/c4, 40/40 mixed, 32/32 at 1K c32; 0 failed.\n\nThe 44K workload uses real LongBench `gov_report` contexts and questions, with disjoint prompt groups for each concurrency point. The 128K prompts are built from three 44K sources. Mixed uses 40 LongBench prompts in 10 groups of 4, with aligned shared prefixes of 512/2048/8192 tokens, output length 1024, Poisson arrivals at 0.5 req/s, max concurrency 16, prefix cache reset before the run.\n\n#### P99 TTFT\n\n| point | B P99 | C P99 |\n|---|---:|---:|\n| 44K c1 | 7090.0 | **6129.6** |\n| 44K c4 | 27355.0 | **24685.5** |\n| 44K c8 | 54460.4 | **46682.7** |\n| 44K c16 | 110047.0 | **94363.0** |\n| 128K c1 | 24749.5 | **18107.5** |\n| 128K c4 | 97286.3 | **71039.5** |\n| mixed | 30020.9 | **24242.9** |\n| 1K c32/512 | 4156.4 | **4128.9** |\n\n### HiSparse off baseline\n\n**A** = HiSparse off with attention ShardQ on and model-level residual SP on.\n\nA is HiSparse off **and** model-level residual SP on; C is HiSparse on **and** residual SP off via #68074. On mean TTFT, C is about 10-18% slower than A at most long-context points, and 24% slower at 1K c32/512; 44K c16 is the exception because A has a high-tail request (mean 52.8s, median 45.8s, C median 50.8s). At 1K c32/512, C and A have essentially equal TPOT. This gap is consistent with HiSparse overhead plus the disabled model-level SP; this run does not isolate the two. The 1K c32/512 result makes that explicit: C vs A is +24.2% while B vs A is +25.5% with ShardQ off, so HiSparse overhead alone is already of the same order.\n\n| point | A TTFT | A TPOT | A out tok/s | C vs A TTFT | C vs A TPOT | C vs A out |\n|---|---:|---:|---:|---:|---:|---:|\n| 44K c1 | 5459.7 | 15.0 | 48.97 | +11.0% | +4.1% | -5.6% |\n| 44K c4 | 11375.8 | 36.2 | 84.07 | +15.7% | +4.4% | -6.6% |\n| 44K c8 | 17038.4 | 57.3 | 107.39 | +10.6% | +5.3% | -6.1% |\n| 44K c16 | 52845.2 | 72.9 | 107.91 | -3.6% | +16.4% | +8.4% |\n| 128K c1 | 16388.3 | 15.1 | 31.76 | +10.3% | +3.1% | -6.4% |\n| 128K c4 | 40817.8 | 49.8 | 43.94 | +10.5% | +6.8% | -7.8% |\n| mixed | 6465.5 | 69.4 | 179.94 | +18.5% | +5.2% | -5.1% |\n| 1K c32/512 | 2130.5 | 55.9 | 532.93 | +24.2% | -0.3% | -1.3% |\n\n## Accuracy\n\nOn head `687ee7b562`, I ran full GSM8K-1319 (8-shot, greedy, max-tokens 512, concurrency 16):\n\n| configuration | accuracy | errors | seconds |\n|---|---:|---:|---:|\n| **A (HiSparse off)** | 0.9158 | 0 | 504.2 |\n| **B (HiSparse on, ShardQ off)** | 0.9143 | 0 | 516.1 |\n| **C (HiSparse on, attention ShardQ on)** | 0.9174 | 0 | 513.1 |\n\nC vs B is +0.31 percentage points, within run-to-run noise. These GSM8K prompts are 1,157-1,266 tokens, below `index_topk=2048`, so this is a general sanity check and does not exercise ShardQ.\n\nI also ran needle-in-a-haystack at 8K, 32K and 128K: 3 needles per seed, 5 seeds per length. The first question of each seed is a cold prefill; the other two read the cached prefix.\n\n| length | B hits | C hits |\n|---:|---:|---:|\n| 8K | 15/15 | 15/15 |\n| 32K | 15/15 | 15/15 |\n| 128K | 15/15 | 15/15 |\n\nAll 90 needle retrievals passed. Unlike GSM8K, these prompts cross `index_topk`, so this is the path-specific accuracy check for ShardQ.\n\n## Scope and limitations\n\n- The enabled combination is limited to eligible DeepSeek/GLM implementations using the `DeepseekV32Model`-based NVIDIA FlashMLA sparse path with an `fp8_ds_mla` cache when the existing ShardQ gates pass, including local heads < 32, TP > 1, DCP=PCP=1, a supported cudagraph mode, the per-step token threshold, at least one sequence longer than `index_topk`, and a matching speculative boundary.\n- `fuse_sp` + HiSparse is disabled by the existing `use_sp_shardq` gate. It was not run end-to-end: `use_sequence_parallel_moe` requires DP > 1, and the GLM-5.3 checkpoint does not fit in TP4xDP2 on a single 8xH20 node.\n- HiSparse + MTP/spec decode is enabled by default when the backend gates pass. The boundary tests cover `max_decode_query_len` and drafter-added slots, but the H20 serving runs use no speculative config, so this combination has no host-backed E2E.\n- The padded-head geometry where the actual global head count is not a multiple of 64 is unit-tested only. The measured GLM-5.3-W4AFP8 has 64 heads / TP8 = 8 local / 64 global / 64 padded; the `unshard_out` padded-stride path is not exercised by the serving runs.\n- B200/SM100 CI will run the builder and real-kernel tests, not a service-path E2E.\n- Upstream #66027 adds DCP ShardQ on FlashInfer/SM100. That path is orthogonal: this PR does not enable HiSparse + DCP, and PCP remains excluded.\n- DeepSeek V3.2 shares `DeepseekV32Model` and is affected, but I did not run it.\n- HY V4 explicitly opts out of HiSparse+ShardQ while retaining ordinary ShardQ.\n- GLM-5.3-Flash uses a separate `glm5next` implementation and is out of scope.\n- Validation is H20/SM90, GLM-5.3-W4AFP8 and single-node TP8. I did not validate other hardware, other quantization settings, P/D serving or multi-node performance.\n- The extra workspace for the 128-global-head/TP8 geometry is 1,140,850,688 bytes (1.0625 GiB) (q workspace + padded_out). This is a spec calculation, not a measured runtime KV-capacity change; the measured 64-head/TP8 model uses a 64-head padded width and does not pay this extra cost.\n- `HiSparseMLAIndexGroup` is also used by Qwen4 QSA HiSparse prefill; its metadata has no `shardq_num_decodes`, so the shared staging path keeps the `num_decodes` fallback. A unit test covers that contract; I did not run Qwen4 on H20.\n- The builder-level composition test is not a host-backed E2E. The H20 serving runs cover the full path; a real-entry quantized HiSparse+ShardQ nightly remains future automated coverage.\n\n## Reproduction\n\nStart the service with the H20 EP-off configuration:\n\n```bash\nvllm serve <GLM-5.3-W4AFP8> \\\n  --served-model-name GLM-5.3-W4AFP8 \\\n  --trust-remote-code \\\n  --tensor-parallel-size 8 \\\n  --max-model-len 131072 \\\n  --max-num-seqs 16 \\\n  --max-num-batched-tokens 8192 \\\n  --gpu-memory-utilization 0.92 \\\n  --kv-cache-dtype fp8_ds_mla \\\n  --moe-backend cutlass \\\n  --linear-backend cutlass \\\n  --scheduler-reserve-full-isl \\\n  --enable-prefix-caching \\\n  --attention-config '{\"hisparse_config\":{\"device_buffer_size\":8192}}' \\\n  --kv-transfer-config '{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":128}}'\n```\n\nAdd `\"sparse_mla_shard_q\": false` to the attention config for B. C uses the default. Do not set `sparse_mla_shard_q_mode=\"fuse_sp\"` under HiSparse; the gate falls back to the default path.\n\nRun the matrix with:\n\n```bash\nvllm bench serve --backend openai --base-url http://127.0.0.1:8021 \\\n  --model <GLM-5.3-W4AFP8> --served-model-name GLM-5.3-W4AFP8 \\\n  --tokenizer <GLM-5.3-W4AFP8> --trust-remote-code \\\n  --dataset-name custom --dataset-path <longbench-44k.jsonl> \\\n  --output-len 1000 --temperature 0 --ignore-eos --disable-shuffle \\\n  --save-result\n```\n\nUse prompt/concurrency 8/1, 8/4, 16/8 and 16/16 for 44K, and the 128K datasets at 4/1 and 4/4. For mixed, use the shared-prefix dataset with `--output-len 1024 --request-rate 0.5 --max-concurrency 16`. For 1K c32/512, restart the service with `--max-num-seqs 64` and use `--dataset-name random --random-input-len 1024 --random-output-len 512 --num-prompts 32 --max-concurrency 32`.\n\nTests:\n\n```bash\npytest tests/v1/attention/test_shardq.py -q\npytest tests/v1/attention/test_sparse_mla_backends.py -k hisparse -q\npytest tests/v1/attention/test_sparse_mla_backends.py -k \"hisparse or localize_prefill_chunks or is_shardq_local\" -q\npytest tests/v1/attention/test_sparse_mla_backends.py::test_bf16_flash_mla_kernel_limits_non_shardq_head_width -q\n```\n\nI used AI assistance to develop and validate this change.\n\n---\n\n<details>\n<summary>Pull Request Checklist</summary>\n\n- [x] I used vLLM's `/pr-checklist` skill.\n- [x] I used AI assistance during the creation of this PR.\n- [x] **Design Fit:** Minimizes impact on core components, reuses existing functionality, and keeps the HiSparse path separate from upstream DCP ShardQ.\n- [x] **Testing and Validation:** Includes focused regression coverage and documents external validation and remaining hardware/CI limitations.\n- [x] **Code Quality and Style:** Keeps the implementation scoped and updates relevant rendered documentation.\n- [x] **Pull Request Contents:** Explains the design, performance evidence, rebase interaction, tests, limitations and AI assistance.\n\n</details>\n\n**BEFORE SUBMITTING, PLEASE READ <https://docs.vllm.ai/en/latest/contributing>**\n\n</details>\n\n\n",
+    "author": "yeshihai",
+    "url": "https://github.com/vllm-project/vllm/pull/67510",
+    "labels": [
+     "documentation",
+     "ready",
+     "ci/build",
+     "qwen",
+     "deepseek",
+     "nvidia",
+     "hisparse"
+    ],
+    "files": [
+     ".buildkite/test_areas/attention.yaml",
+     "tests/v1/attention/test_shardq.py",
+     "tests/v1/attention/test_sparse_mla_backends.py",
+     "vllm/config/attention.py",
+     "vllm/model_executor/layers/attention/sparse_mla_attention.py",
+     "vllm/models/deepseek_v32/attention.py",
+     "vllm/models/hy_v4/nvidia/flashmla_sparse.py",
+     "vllm/models/qwen4_exp/nvidia/qsa_hisparse.py",
+     "vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py",
+     "vllm/v1/attention/backends/mla/flashmla_sparse.py",
+     "vllm/v1/attention/backends/mla/index_group.py",
+     "vllm/v1/attention/ops/shardq.py",
+     "vllm/v1/hisparse/runtime.py"
+    ],
+    "files_truncated": false,
+    "additions": 549,
+    "deletions": 66,
+    "merged_at": "2026-12-05T14:25:36Z"
+   },
+   "score": {
+    "kind": "performance",
+    "one_liner": "Enables token-sharded sparse-MLA prefill under HiSparse, cutting TTFT up to 32% on TP8 for DeepSeek/GLM.",
+    "impact": 4,
+    "impact_why": "Large TTFT/throughput gains (14-32%) on common large models and hardware, but only for sparse-MLA HiSparse setups.",
+    "reach": 3,
+    "reach_why": "Applies to FlashMLA, FlashInfer sparse, and FlashAttention sparse across DeepSeek, GLM, and HY V4, but requires HiSparse and TP.",
+    "lesson": 4,
+    "lesson_why": "Token-sharding prefill to avoid duplicate computation across TP ranks is a broadly useful optimization pattern with nontrivial staging alignment.",
+    "silent_wrong_output": false
+   },
+   "total": 3.7,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 8,
+   "pr": {
+    "repo": "NVIDIA/TensorRT-LLM",
+    "number": 22038,
+    "title": "[#22044][fix] Keep logits rows aligned with the sampler when context logits are gathered without the plan",
+    "body": "## Description\n\nCloses #22044.\n\nWhen a step gathers context logits (scores for every prompt token) without the bounded context-logits plan from #21315, the LM head returns a row for every prompt token of every prompt request, but the sampler, `HandleLogits` and the logits post-processors expect one row per request that did not ask for context logits. The plan is off whenever any request in the step has a per-request `logits_processor`, and also for quantized, LoRA or row-parallel LM heads, Cohere2 and Gemma4, attention DP, and context parallelism. So, on `main`:\n\n- Other requests in the step sample from the wrong rows and produce wrong tokens, with no error.\n- A processor on a request that returns context logits edits its first prompt row, so the first generated token ignores it.\n- After a pause the prompt holds the tokens generated so far, so the processor walk skipped the resumed request's final prompt chunk.\n\nIn such steps, right after the forward, the last pipeline stage now copies one sampling row per prompt request out of the every-token logits, which gives the sampler the layout the plan produces. Logits processors and guided-decoding masks edit that copy, so they never touch the returned context logits. `HandleLogits` stores the requested context logits from the unedited rows when the step is sampled, after the previous batch is harvested, as on `main`. The processor walk counts rows the way the sampler does, and `is_last_context_chunk` finds the final chunk. One visible change: a processor is no longer called on middle prompt chunks, whose rows the sampler drops.\n\nNot changed here: when every prompt request in a step asks for context logits and no request in the step has a processor or guided decoding, the step still keeps every row, as on `main`. Also unchanged: steps that `ContextLogitsPlan.store_full_logits` already stores and shortens on `main`. Those are steps that hold a DeepSeek-V4.1 encoder-replay request, whose replayed prefix tokens add rows (#22742), and steps of a model that returns every prompt row (`returns_full_context_logits`, #21473). This PR's row copy skips every step the plan handles, using the plan's own condition, so each step's rows are shortened once.\n\n## Test Coverage\n\n- `tinyllama_logits_processor_test_harness` (in `llm_test_utils.py` since #21917) keeps its single-request run, now with an exact match (the fuzzy match passed with one wrong token). Then, on the same LLM, it submits one batch with a (processor + context logits), a (context logits only) and a plain request. It checks the forced tokens, `assert_close` between the two context-logits tensors, and equal tokens for the two requests without a processor. Block reuse is off so the batch can't reuse the first run's blocks and skip prefill. All five existing callers run it: single GPU with and without chunked prefill, `(1, 2)`, `(2, 1)` and `tp2pp2`.\n- `test_runner.py` gains two `cpu_only` tests. One, with a `subTest` for each chunk position, checks that a processor runs on a resumed request's last prompt chunk only. The other, `test_full_context_rows_reach_their_own_requests`, uses prompt chunks of 2, 3 and 4 tokens with distinct rows and one generation row, and checks the exact rows kept for sampling and stored for each request. `test_encoder_replay_with_context_logits` from #22742 also checks that a replay step leaves nothing for `HandleLogits` to store again.\n- `test_full_context_logits_mixed_with_decode` (from #21473) and `test_encoder_replay_with_context_logits` (from #22742) cover the steps the plan handles; the first fails if the row copy also runs on them.\n- On an L4, run on 12-02 as this branch's Python over the `release:1.4.0rc4` image (current `main`'s Python needs newer bindings than any released image has): `test_runner.py` and `test_chunked_logits.py` (`-m cpu_only`) pass, 59 tests. `test_context_logits_memory.py` passes except two tests that fail the same way on `main` with that image (its torch has no `cuBLASModule.allow_tf32`). The GPU harness cannot run that way and has not run on this head; its last local run was on 11-24, on the rc4 port of an earlier head, where both single-GPU cases and the `last_chunk=True` subtest failed without the change and passed with it. The 2-GPU and `tp2pp2` cases were not run locally.\n\n## PR Checklist\n\n- [x] PR title follows the template\n- [x] PR description explains the change and how it was tested\n- [x] Tests added\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai -->\n<!-- coderabbit-ai-generated:v1 -->\n\n## Dev Engineer Review\n\n- Requested context logits are stored after the forward and before logits processing. The stored tensor keeps one sampling row per prompt request. This targets the row misalignment in `#22044` when the context-logits plan is off.\n- `context_logits_rows` (new, `context_logits_plan.py`) sets how many rows each context request keeps. `PyExecutor._sample_async` uses it for the logits prefix sum. It replaces the inline conditional based on chunk size.\n- `store_context_logits_from_full_rows` (new) raises `ValueError` when the logits tensor has fewer rows than the scheduled context tokens. No test for this error path appears in the supplied evidence.\n- `runner.py` stores full context logits only on the last pipeline stage. Conditions: context logits are requested, decoding is not speculative, outputs are ordinary token rows, the plan has not handled them, and the batch requires full-context storage. The runner then marks them handled.\n- `_execute_logit_post_processors` uses that marker to compute row stride. It skips non-final context chunks, using `is_last_context_chunk`, and applies context processors to the final row of each context request. Processors no longer run on middle prompt chunks. This is a behavior change. Confirm it against the sampler's row handling.\n- Final-chunk detection changes from `py_orig_prompt_len < len(tokens)` to `is_last_context_chunk`. The linked issue reports that the old check skips a resumed request's final chunk. This summary does not verify the new check against source.\n- Unchanged cases: all-context-logits steps with no processor, and mixed DeepSeek-V4.1 encoder-replay requests. The PR description states both remain open.\n- Other mixed-step triggers from the issue (quantized, LoRA or row-parallel LM heads, Cohere2, Gemma4, attention DP, context parallelism) are not addressed by the supplied evidence.\n- A PR comment cites `test_context_logits_rows.py`. That file is not in the six-file diff. Confirm whether it exists in the final head.\n- A reviewer asked for a rebase onto `main` to include the CI hang fix in `#22101`. Whether the rebase was done is not available in the supplied evidence.\n- `sampling.md` now documents the store-before-processing order and the conditions that trigger it.\n\n## QA Engineer Review\n\nTest files changed:\n- `tests/unittest/llmapi/test_llm.py` (modified): `tinyllama_logits_processor_test_harness` skips when the requested TP/PP world size exceeds the GPU count. It uses direct `LLM` resource management and disables KV-cache block reuse. It runs one request with an exact match on forced tokens. It also runs a mixed batch of processed and unprocessed requests, with context-logit collection. Assertions cover forced tokens, context-logit match within tolerance, and matching token IDs for unprocessed requests.\n- `tests/unittest/_torch/pyexecutor/engine/runners/decoder/test_runner.py` (modified): adds a CPU-only test. It confirms that decoder logit processors run on a request's last context chunk and not on an earlier chunk. This holds even when `get_tokens(0)` includes tokens beyond the original prompt.\n\nTest-list changes: none in the supplied evidence. Presence in `test-db/` or `qa/` is not available.\n\nCoverage gaps:\n- No test shown for the `ValueError` path in `store_context_logits_from_full_rows`.\n- The author says a mixed-batch end-to-end test could be a no-op or flaky, so none is shown.\n- The 2-GPU and `tp2pp2` cases were not run locally. Their results are not available.\n- The author reports that the single-GPU harness cases and the `last_chunk=True` subtest passed with the change. This is author-reported, not CI-verified.\n\nCoverage verdict: needs follow-up.\n\n## Per-File QA Perspective\n\n- `docs/source/torch/features/sampling.md`: Verify the documented store-before-processing order matches runtime behavior on unsupported configurations.\n- `tensorrt_llm/_torch/pyexecutor/context_logits_plan.py`: Verify row counts for requested and unrequested context requests. Verify the `ValueError` when rows are fewer than scheduled context tokens. No test for this path is shown.\n- `tensorrt_llm/_torch/pyexecutor/engine/runners/decoder/runner.py`: Verify processors skip middle prompt chunks and run on the last row of each final chunk. Verify a paused and resumed request still gets its final-chunk processor call.\n- `tensorrt_llm/_torch/pyexecutor/py_executor.py`: Verify the logits prefix sum for mixed context-logits and plain batches. Confirm sampler row offsets still match.\n- `tests/unittest/llmapi/test_llm.py`: Covers forced-token exact match and mixed-batch isolation. The 2-GPU case skips when GPUs are missing. Confirm it runs in CI.\n- `tests/unittest/_torch/pyexecutor/engine/runners/decoder/test_runner.py`: Covers final-chunk-only processor invocation. Confirm the test fails without the fix.\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->\n\n\n\n\n\n",
+    "author": "lminer",
+    "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/22038",
+    "labels": [
+     "Community want to contribute",
+     "ci: full pre-merge approved"
+    ],
+    "files": [
+     "tensorrt_llm/_torch/pyexecutor/context_logits_plan.py",
+     "tensorrt_llm/_torch/pyexecutor/engine/runners/decoder/runner.py",
+     "tensorrt_llm/_torch/pyexecutor/handle_logits.py",
+     "tensorrt_llm/_torch/pyexecutor/py_executor.py",
+     "tests/unittest/_torch/pyexecutor/engine/runners/decoder/test_runner.py",
+     "tests/unittest/llmapi/llm_test_utils.py"
+    ],
+    "files_truncated": false,
+    "additions": 339,
+    "deletions": 23,
+    "merged_at": "2026-12-05T00:23:40Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix logits row misalignment when context logits are gathered without the plan, preventing wrong tokens.",
+    "impact": 5,
+    "impact_why": "Silent wrong outputs for common setups with context logits and processors.",
+    "reach": 3,
+    "reach_why": "Affects TensorRT-LLM deployments using context logits with certain conditions.",
+    "lesson": 2,
+    "lesson_why": "Row alignment between logits and sampler is a transferable bug class.",
+    "silent_wrong_output": true
+   },
+   "total": 3.5,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 9,
+   "pr": {
+    "repo": "pytorch/pytorch",
+    "number": 207160,
+    "title": "[DTensor] Stop forwarding Partial(sum) through fill_ and Partial through view(dtype)",
+    "body": "Stack from [ghstack](https://github.com/ezyang/ghstack/tree/0.12.0) (oldest at bottom):\n* #207165\n* #207161\n* #207676\n* #207166\n* #207677\n* #207164\n* #207162\n* __->__ #207160\n* #207675\n* #207674\n* #207673\n* #207163\n\n`propagate_single_input_single_dim_strategy` forwarded every pending\nreduction (sum/avg/min/max) for all of its ops, which is wrong for two:\n\n- `aten.fill_.Scalar`: every rank writes the same value, so a pending\n  `Partial(\"sum\")` reduces to the value times the size of the Partial\n  mesh dims. The strategy now passes only avg/min/max through. A zero\n  fill of a `Partial(\"sum\")` is still exact (so `fill_(0)` /\n  `nn.init.zeros_` keep working like `zero_`), as is any fill when the\n  `Partial(\"sum\")` mesh dims all have size 1; a small custom op handler\n  fills the local tensors in place for those cases, so neither the\n  strategy nor the sharding cache key depends on the fill value (keying\n  on it would hash Python complex values, which the C++ cache rejects,\n  and add a cache entry per distinct value). Since `fill_` is in-place\n  it cannot reduce first, so a nonzero fill of a `Partial(\"sum\")` now\n  raises, suggesting\n  `t = torch.full_like(t, value)`, instead of silently returning a wrong\n  value.\n- `aten.view.dtype`: reinterpreting bits commutes with no reduction (sum\n  of bit patterns is meaningless, and negative floats reverse the integer\n  order), so a Partial input whose dtype changes was silently wrong.\n\n`view.dtype` gets its own strategy, which, like the other view ops\n(`strict_view` in `_view_ops.py`), never redistributes its input: doing so\nwould return a result that no longer aliases the input (writes through it\nwould not reach the input). It keeps the input placements when the dtype\nis unchanged (any placement, including Partial), or when the input has no\nPartial placement and, if the element size changes, the last dim is\nevenly sharded both before and after the view (each rank rescales its own\nlast dim, which only matches the global chunking then). Otherwise it\nraises, saying the view would require redistributing the input and\nsuggesting to redistribute first (e.g. to `Replicate()`, or to an even\nsharding of the last dim). That covers:\n\n- a Partial input with a different dtype, even of the same element size\n  (e.g. float32 -> int32);\n- an uneven last-dim shard with an element-size change, which was\n  silently wrong (float32 `(4, 5)` `Shard(1)` on 2 ranks -> local int8\n  widths 12 and 8, vs. 10 and 10 implied by the global shape) or raised\n  in the local view (int8 `(4, 4)` `Shard(1)` on 4 ranks viewed as\n  float32).\n\nEven last-dim shards (e.g. 1-D `Shard(0)` buffers, or the FSDP2 + TP\nlayout `(_StridedShard(d, sf=tp), Shard(d))`, whose shards are counted as\nin `is_tensor_evenly_shardable_on_dim`) and other dims stay sharded with\nno communication, as before.\n\n`test_fill_inplace_partial_sum` asserted the old `8 * world_size` result;\nit is replaced by `test_fill_inplace_partial`, which also covers `fill_(0)`,\nsize-1 Partial mesh dims and complex fill values.\n`test_view_dtype_partial` covers the Partial raise and the same-dtype\npass-through, and `test_view_dtype_last_dim_shard` covers even last-dim\nshards (no communication, result aliases the input) and the uneven raise.\n\nFixes #204976\nFixes #203981",
+    "author": "pianpwk",
+    "url": "https://github.com/pytorch/pytorch/pull/207160",
+    "labels": [
+     "Merged",
+     "release notes: distributed (dtensor)",
+     "ciflow/dtensor",
+     "ready for review",
+     "GL/superseded"
+    ],
+    "files": [
+     "test/distributed/tensor/test_tensor_ops.py",
+     "torch/distributed/tensor/_ops/_tensor_ops.py"
+    ],
+    "files_truncated": false,
+    "additions": 354,
+    "deletions": 14,
+    "merged_at": "2026-12-05T10:05:16Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fixes DTensor fill_ and view(dtype) silently producing wrong results for Partial tensors.",
+    "impact": 5,
+    "impact_why": "Prevents silent wrong outputs in DTensor fill_ and view(dtype) for Partial tensors.",
+    "reach": 2,
+    "reach_why": "Affects DTensor users on distributed setups, but not all PyTorch users.",
+    "lesson": 3,
+    "lesson_why": "Don't forward reductions through ops that don't preserve semantics.",
+    "silent_wrong_output": true
+   },
+   "total": 3.5,
+   "related": [
+    207164
+   ],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  },
+  {
+   "rank": 10,
+   "pr": {
+    "repo": "ggml-org/llama.cpp",
+    "number": 33584,
+    "title": "CUDA: few-row MMQ for F8_E4M3 weights",
+    "body": "## Overview\n\nFollow-up to #32610.\n\nThis PR adds F8_E4M3 to the few-row MMQ kernel (MUL_MAT, up to 24 src1 columns): from 2 columns on Blackwell (RTX 50xx and RTX PRO Blackwell, cc 12.0; DGX Spark, cc 12.1), from 4 on Ada (cc 8.9) and from 6 on Ampere GA10x (cc 8.6). MMVF is not changed.\n\nNVIDIA's NVFP4 checkpoints keep the attention and GDN projections in FP8. At speculative decoding batch sizes these mat-muls ran on MMVF (2-8 tokens) and cuBLASLt (9-24 tokens) and made the checkpoint about 30% slower than the same model with Q8_0 attention.\n\n## Implementation\n\n- The E4M3 weights are converted to FP16 (exact) and multiplied with FP16 m16n8k16 MMAs with FP32 accumulation. src1 is converted to FP16 with a power-of-2 scale per 256 values and column (`quantize_mmq_few_f16`). The weight scale is applied in the write-back.\n- At 9-24 tokens this replaces cuBLASLt with FP8 activations, so the precision also improves. FP8 MMA with FP8 src1 was tried: 0-0.7% faster at 3-8 tokens for 3.6x the KLD, not used.\n- MUL_MAT_ID above 8 tokens reaches few-row through the per-expert MUL_MAT fallback. With an F8 KV cache and flash attention off, KQV also takes few-row at 2-24 tokens (faster than MMVF and cuBLASLt, same perplexity).\n\n## Performance\n\nQwen3.8-27B, NVIDIA NVFP4 checkpoint (208 FP8 matrices). Master 7d58ebd90 vs this PR.\n\nSPEED-Bench, RTX 5090: DFlash2 Q4_K_M draft, `--spec-type draft-dflash --spec-draft-n-max 7`, 80 coding conversations, OSL 1024, greedy.\n\n| | ms / verify step | tok/s |\n|---|---:|---:|\n| master | 27.24 | 150.97 |\n| PR | 18.23 | 222.71 |\n| speedup | 1.494x | 1.475x |\n\n`llama-bench -p 576 -n 0 -ub N -r 5` (DGX Spark: `-p 288 -r 3`, `-p 144` at 2-3 tokens), 4 alternating rounds. RTX 4090 and RTX 3090 Ti: 2 alternating rounds (4, 8 and 16 tokens with `-p 480 -r 3`). Speedup = PR t/s / master t/s; \"-\" = MMVF, as on master.\n\n| GPU | 2 | 3 | 4 | 8 | 12 | 16 | 18 | 24 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n| RTX 5090 | 1.058 | 1.133 | 1.302 | 1.599 | 1.086 | 1.081 | 1.010 | 0.997 |\n| DGX Spark | 1.021 | 1.032 | 1.059 | 1.173 | 1.040 | 1.042 | 1.027 | 1.028 |\n| RTX 4090 | - | - | 1.061 | 1.412 | 1.057 | 1.056 | 1.048 | 1.052 |\n| RTX 3090 Ti | - | - | - | 1.203 | 1.354 | 1.354 | 1.286 | 1.288 |\n\nCrossover with few-row turned on at every size: RTX 4090 0.996 at 2 and 1.008 at 3 tokens; RTX 3090 Ti 0.82-0.95 at 2-4, 1.007 at 5 and 1.08 at 6 tokens. On the RTX 3090 Ti master converts the FP8 weights to F16 for cuBLAS above 8 tokens.\n\n## Accuracy\n\nWikitext-2 test, 20 chunks of 512 tokens, RTX 5090. Reference: master at ubatch 8 (MMVF, F32 src1).\n\n| ubatch | master | PR |\n|---:|---:|---:|\n| 8 | reference | 0.000272 |\n| 16 (master: cuBLASLt, FP8 src1) | 0.00216 | 0.000285 |\n\n## Testing\n\n- `test-backend-ops -o MUL_MAT` 2875/2875 and `-o MUL_MAT_ID` 1104/1104 on the RTX 5090 and DGX Spark; `-p f8_e4m3` for MUL_MAT, MUL_MAT_ID and MUL_MAT_FUSION (132/132, 83/83, 214/214) also on the RTX 4090 and RTX 3090 Ti.\n- New F8 cases: 2-24 columns with 1-3 column groups, odd K, broadcast, permuted and padded src0/src1, WEIGHTS buffer, BF16 src1, src1 rows and blocks with different power-of-2 scales, the KQV shape of an F8 V cache, MUL_MAT_ID with 9-24 tokens. The F8 tolerance on NATIVE_FP8 devices is now 1e-4 up to 8 columns (5e-3 above, for cuBLASLt).\n\n## Requirements\n\n- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)\n- AI usage disclosure: YES - Paired with Claude",
+    "author": "anujj",
+    "url": "https://github.com/ggml-org/llama.cpp/pull/33584",
+    "labels": [
+     "testing",
+     "ggml",
+     "CUDA"
+    ],
+    "files": [
+     "ggml/src/ggml-cuda/ggml-cuda.cu",
+     "ggml/src/ggml-cuda/mmq-few.cu",
+     "ggml/src/ggml-cuda/mmq-few.cuh",
+     "ggml/src/ggml-cuda/quantize.cu",
+     "ggml/src/ggml-cuda/quantize.cuh",
+     "tests/test-backend-ops.cpp"
+    ],
+    "files_truncated": false,
+    "additions": 299,
+    "deletions": 29,
+    "merged_at": "2026-12-05T10:10:05Z"
+   },
+   "score": {
+    "kind": "performance",
+    "one_liner": "Adds FP8 E4M3 support to few-row MMQ, up to 1.5x faster NVFP4 speculative decoding on CUDA.",
+    "impact": 4,
+    "impact_why": "1.5x speedup on common NVFP4 checkpoints for speculative decoding, with improved precision; not a correctness fix.",
+    "reach": 3,
+    "reach_why": "CUDA GPUs with FP8 support (Blackwell, Ada, Ampere); affects a notable but not universal segment.",
+    "lesson": 3,
+    "lesson_why": "Converting FP8 weights to FP16 for MMA and applying scale in write-back is a reusable pattern for FP8 inference.",
+    "silent_wrong_output": false
+   },
+   "total": 3.4,
+   "related": [],
+   "research": null,
+   "confidence": null,
+   "reverted_by": null
+  }
+ ],
+ "others": [
+  {
+   "pr_key": "vllm-project-vllm-70454",
+   "repo": "vllm-project/vllm",
+   "number": 70454,
+   "title": "[Bugfix][Core] Tag MultiprocExecutor RPCs with call_id to discard stale worker replies",
+   "url": "https://github.com/vllm-project/vllm/pull/70454",
+   "one_liner": "Tag MultiprocExecutor RPCs with call_id to discard stale worker replies.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55453",
+   "repo": "sgl-project/sglang",
+   "number": 55453,
+   "title": "[Feat] rust-server: Catch runtime thread panics: 503 health on a thread death, teardown on a singleton stage, 500 on a caught request panic",
+   "url": "https://github.com/sgl-project/sglang/pull/55453",
+   "one_liner": "Rust server now catches thread panics, fails health on death, and returns 500 on caught request panics.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-52310",
+   "repo": "sgl-project/sglang",
+   "number": 52310,
+   "title": "[Perf] diffusion: Accelerate Wan2.2 and Cosmos3 VAE decoding with Winograd Conv3D",
+   "url": "https://github.com/sgl-project/sglang/pull/52310",
+   "one_liner": "Speeds up Wan2.2 and Cosmos3 VAE decoding with Winograd Conv3D, gated on high quality.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-52230",
+   "repo": "sgl-project/sglang",
+   "number": 52230,
+   "title": "[Fix] multimodal: Fall back to CPU reliably when image preprocessing runs out of GPU memory",
+   "url": "https://github.com/sgl-project/sglang/pull/52230",
+   "one_liner": "Fix multimodal image preprocessing CPU fallback on GPU OOM by releasing memory before retry.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-63134",
+   "repo": "vllm-project/vllm",
+   "number": 63134,
+   "title": "[Bugfix][EPLB] Share one NIXL agent per worker across elastic EP reconfigurations, enable MI355 scaling test",
+   "url": "https://github.com/vllm-project/vllm/pull/63134",
+   "one_liner": "Reuse NIXL agent across EPLB reconfigurations to prevent duplicate IPC exports and fix MI355 scaling.",
+   "total": 3.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-55450",
+   "repo": "sgl-project/sglang",
+   "number": 55450,
+   "title": "[Perf] mem_cache: Hand a capped radix key to the Rust tree core as a view",
+   "url": "https://github.com/sgl-project/sglang/pull/55450",
+   "one_liner": "Avoid a host copy for capped radix keys in SGLang's memory cache, speeding up prefix matching.",
+   "total": 3.3
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-6810",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 6810,
+   "title": "MegaMOE Integration",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/6810",
+   "one_liner": "Integrates MegaMOE, a new MoE routing/kernel approach, into Megatron-LM core.",
+   "total": 3.3
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-29143",
+   "repo": "ggml-org/llama.cpp",
+   "number": 29143,
+   "title": "feat(qwen35): support d2t draft-vocabulary trim for MTP speculative decoding",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/29143",
+   "one_liner": "Adds d2t draft-vocabulary mapping support to Qwen 3.8 MTP speculative decoding, enabling compact vocab models and up to 2.4x speedup.",
+   "total": 3.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-72037",
+   "repo": "vllm-project/vllm",
+   "number": 72037,
+   "title": "[Bugfix][SleepMode] Allocate CPU backups with cudaHostAlloc",
+   "url": "https://github.com/vllm-project/vllm/pull/72037",
+   "one_liner": "Sleep-mode CPU backups now use cudaHostAlloc to prevent NUMA migration, fixing severe copy slowdowns on GB300.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-68125",
+   "repo": "vllm-project/vllm",
+   "number": 68125,
+   "title": "[Bugfix] Preserve caller prompts during truncation",
+   "url": "https://github.com/vllm-project/vllm/pull/68125",
+   "one_liner": "Fix LLM.generate mutating user prompt dicts during truncation, preventing shortened prompts on reuse.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-55230",
+   "repo": "sgl-project/sglang",
+   "number": 55230,
+   "title": "[Fix] mimo-v2: [sglang-miles] Keep attention_value_scale out of o_proj when LoRA is enabled",
+   "url": "https://github.com/sgl-project/sglang/pull/55230",
+   "one_liner": "Fix LoRA adapter on MiMo-V2 when attention_value_scale is folded into o_proj, preventing 1.41x over-scaling.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-54292",
+   "repo": "sgl-project/sglang",
+   "number": 54292,
+   "title": "[Fix] hicache: Order frees that act at once behind write-back copies",
+   "url": "https://github.com/sgl-project/sglang/pull/54292",
+   "one_liner": "Fix race where write-back copies could be overwritten when allocator reuses pages immediately, causing corrupted KV.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-54289",
+   "repo": "sgl-project/sglang",
+   "number": 54289,
+   "title": "[Fix] mem_cache: Copy a retraction backup's in-flight page after the forward, without a host wait",
+   "url": "https://github.com/sgl-project/sglang/pull/54289",
+   "one_liner": "Fixed torn reads by fencing retraction backup copies after the forward stream.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "pytorch-pytorch-208128",
+   "repo": "pytorch/pytorch",
+   "number": 208128,
+   "title": "[MPS][Inductor] Fix race corrupting BatchNorm running stats",
+   "url": "https://github.com/pytorch/pytorch/pull/208128",
+   "one_liner": "Fix race condition in MPS Inductor batch norm where multiple threads corrupt running stats.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "pytorch-pytorch-207833",
+   "repo": "pytorch/pytorch",
+   "number": 207833,
+   "title": "[distributed] Fix Windows gloo allreduce crash by moving ProcessGroupGlooCuda.cpp to base_sources",
+   "url": "https://github.com/pytorch/pytorch/pull/207833",
+   "one_liner": "Fixed Windows gloo allreduce crash by including CUDA creator in base sources.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "pytorch-pytorch-207798",
+   "repo": "pytorch/pytorch",
+   "number": 207798,
+   "title": "[DTensor] Only pass Partial(\"avg\") through linear pointwise ops for floating dtypes",
+   "url": "https://github.com/pytorch/pytorch/pull/207798",
+   "one_liner": "Fix silent wrong outputs from integer Partial('avg') in DTensor linear pointwise ops by requiring floating dtype.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "pytorch-pytorch-207339",
+   "repo": "pytorch/pytorch",
+   "number": 207339,
+   "title": "[DTensor] Do not run pooling and upsampling on empty channel shards",
+   "url": "https://github.com/pytorch/pytorch/pull/207339",
+   "one_liner": "Fixed DTensor pooling/upsampling crash/hang on empty channel shards by forcing reduction.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "pytorch-pytorch-207338",
+   "repo": "pytorch/pytorch",
+   "number": 207338,
+   "title": "[DTensor] Reduce Partial(max/min) before FFTs and torch.complex",
+   "url": "https://github.com/pytorch/pytorch/pull/207338",
+   "one_liner": "Fix silent wrong outputs from DTensor FFT and complex casts with Partial(max/min) by reducing first.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "pytorch-pytorch-205210",
+   "repo": "pytorch/pytorch",
+   "number": 205210,
+   "title": "[dynamo] Record each inlined code object once in a precompile package",
+   "url": "https://github.com/pytorch/pytorch/pull/205210",
+   "one_liner": "Precompile package now deduplicates inlined code objects, cutting add_inlined_source time from 78.8s to 0.057s for large models.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33705",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33705,
+   "title": "vulkan: clamp rms_norm_mul_rope read to avoid OOB",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33705",
+   "one_liner": "Clamp OOB read in Vulkan fused RMS norm shader to fix Nvidia hang.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-71810",
+   "repo": "vllm-project/vllm",
+   "number": 71810,
+   "title": "[Kernel] Update DeepGEMM commit",
+   "url": "https://github.com/vllm-project/vllm/pull/71810",
+   "one_liner": "Update DeepGEMM pin to latest dev, adding SM100 Mega MoE support and fixing SM90/SM120 bugs.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-55545",
+   "repo": "sgl-project/sglang",
+   "number": 55545,
+   "title": "[Fix] pd: Send the last KV after the step's auxiliary output, and write each decode aux row from one prefill rank",
+   "url": "https://github.com/sgl-project/sglang/pull/55545",
+   "one_liner": "Fix PD disaggregation so auxiliary metadata is consumed before last send and written by a single rank, preventing lost/raced data.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-55518",
+   "repo": "sgl-project/sglang",
+   "number": 55518,
+   "title": "[Feat] load-report: Report requests pushed to a rank's scheduler but not yet received, in /v1/loads",
+   "url": "https://github.com/sgl-project/sglang/pull/55518",
+   "one_liner": "Adds per-rank unreceived request/token counters to /v1/loads so routers see requests in flight.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-199709",
+   "repo": "pytorch/pytorch",
+   "number": 199709,
+   "title": "[jit] Cache type-string parsing across Unpickler instances (#199709)",
+   "url": "https://github.com/pytorch/pytorch/pull/199709",
+   "one_liner": "Cache type-string parsing in Unpickler via thread-local map, avoiding re-parsing per message.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20102",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20102,
+   "title": "fix(runtime): don't reset the health-check canary on cancelled requests",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20102",
+   "one_liner": "Fix health-check canary so cancelled requests no longer reset the idle timer, catching frozen engines.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20045",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20045,
+   "title": "refactor(frontend): the frontend host owns the model catalog, system routes, and drain",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20045",
+   "one_liner": "Refactors frontend host to own catalog, routes, drain; gRPC now serves metrics and drains properly.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-16256",
+   "repo": "ai-dynamo/dynamo",
+   "number": 16256,
+   "title": "fix(backends): enforce configurable output token ceilings",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/16256",
+   "one_liner": "Enforce configurable output token ceilings across vLLM, SGLang, and TRT-LLM",
+   "total": 3.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-70926",
+   "repo": "vllm-project/vllm",
+   "number": 70926,
+   "title": "[Bugfix][Hy4] Fix out-of-bounds M-RoPE read while capturing breakable CUDA graphs",
+   "url": "https://github.com/vllm-project/vllm/pull/70926",
+   "one_liner": "Fix out-of-bounds M-RoPE index read during breakable CUDA graph capture on ROCm for Hy4.",
+   "total": 2.8
+  },
+  {
+   "pr_key": "pytorch-pytorch-207163",
+   "repo": "pytorch/pytorch",
+   "number": 207163,
+   "title": "[DTensor] Add a pixel_shuffle / pixel_unshuffle strategy that checks per-rank block alignment",
+   "url": "https://github.com/pytorch/pytorch/pull/207163",
+   "one_liner": "Adds DTensor sharding strategy for pixel_shuffle/unshuffle, fixing crashes and silent wrong outputs.",
+   "total": 2.8
+  },
+  {
+   "pr_key": "vllm-project-vllm-67353",
+   "repo": "vllm-project/vllm",
+   "number": 67353,
+   "title": "[Bugfix][Multimodal] Count encoder profiling items from the processed dummy",
+   "url": "https://github.com/vllm-project/vllm/pull/67353",
+   "one_liner": "Fix encoder profiling to count from processed dummy tokens, preventing OOM with multimodal image hints.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-54347",
+   "repo": "vllm-project/vllm",
+   "number": 54347,
+   "title": "[Kimi K3] Support sequence parallelism with pipeline parallelism",
+   "url": "https://github.com/vllm-project/vllm/pull/54347",
+   "one_liner": "Enable Kimi K3 sequence parallelism with pipeline parallelism for DeepGEMM MegaMoE, improving throughput by up to 64% on B200.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55539",
+   "repo": "sgl-project/sglang",
+   "number": 55539,
+   "title": "[Perf] multimodal: Hash large feature leaves on all cores",
+   "url": "https://github.com/sgl-project/sglang/pull/55539",
+   "one_liner": "Multithreaded BLAKE3 for large feature leaves cuts multimodal request latency.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55433",
+   "repo": "sgl-project/sglang",
+   "number": 55433,
+   "title": "[Fix] Diffusion: avoid unnecessary communication setup on single-GPU workers",
+   "url": "https://github.com/sgl-project/sglang/pull/55433",
+   "one_liner": "Avoid TCP rendezvous for single-GPU diffusion workers, using process-local store, fixing slow startup failures.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-9957",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 9957,
+   "title": "[GTP] Route BF16 and nested checkpoint replay through the recompute prefetch chain",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/9957",
+   "one_liner": "Fix GTP to use the recompute prefetch chain for BF16 and nested checkpoint replay.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-208205",
+   "repo": "pytorch/pytorch",
+   "number": 208205,
+   "title": "[inductor] Fix mix-order outer reductions that read the outer side",
+   "url": "https://github.com/pytorch/pytorch/pull/208205",
+   "one_liner": "Inductor now rejects mix-order fusions when an outer reduction depends on another outer-side op, preventing crashes and wrong results.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-208124",
+   "repo": "pytorch/pytorch",
+   "number": 208124,
+   "title": "[cuDNN SDPA] Enable forward with key/value sequence length 1 on cuDNN >= 9.14.0",
+   "url": "https://github.com/pytorch/pytorch/pull/208124",
+   "one_liner": "Enables cuDNN SDPA forward for seq len 1 on cuDNN >=9.14, speeding decode and cross-attention.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-207675",
+   "repo": "pytorch/pytorch",
+   "number": 207675,
+   "title": "[DTensor] Keep use_strided_shard_as_shard_order=False through __tensor_unflatten__",
+   "url": "https://github.com/pytorch/pytorch/pull/207675",
+   "one_liner": "Fix DTensor compile failure by preserving use_strided_shard_as_shard_order through tensor_unflatten.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-207314",
+   "repo": "pytorch/pytorch",
+   "number": 207314,
+   "title": "[cuDNN SDPA] Build graphs before caching them",
+   "url": "https://github.com/pytorch/pytorch/pull/207314",
+   "one_liner": "Fix cuDNN SDPA crash by building graphs before caching them.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-207162",
+   "repo": "pytorch/pytorch",
+   "number": 207162,
+   "title": "[DTensor] Only pass Partial through avg_pool / interpolating upsample for floating dtypes",
+   "url": "https://github.com/pytorch/pytorch/pull/207162",
+   "one_liner": "Fixed DTensor avg_pool and interpolating upsample to pass Partial only for floating dtypes, avoiding truncated/rounded wrong results.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "triton-lang-triton-13106",
+   "repo": "triton-lang/triton",
+   "number": 13106,
+   "title": "[GPU] Reject remote shared subview origins in CTA-local operations",
+   "url": "https://github.com/triton-lang/triton/pull/13106",
+   "one_liner": "Adds validation to reject remote shared subview origins in CTA-local ops, preventing invalid codegen.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33800",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33800,
+   "title": "vulkan: optimize vision encoder performance on AMD RDNA3/4",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33800",
+   "one_liner": "Optimized Vulkan flash attention and fp16 matmul for AMD RDNA3/4, speeding up vision encoders by up to 3x.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33659",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33659,
+   "title": "llama : place Gemma 4 assistant attention heads with the shared target KV for -sm tensor",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33659",
+   "one_liner": "Fix Gemma 4 assistant attention heads to use shared target KV placement, preventing crash.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33377",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33377,
+   "title": "mtmd: enforce no_realloc",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33377",
+   "one_liner": "Enforce no_realloc in mtmd to reduce memory usage, lowering default max image size requiring explicit CLI override.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55467",
+   "repo": "sgl-project/sglang",
+   "number": 55467,
+   "title": "[Feat] sgl-router: Default --chat-routing to reorg",
+   "url": "https://github.com/sgl-project/sglang/pull/55467",
+   "one_liner": "Default sgl-router to reorg chat routing, rejecting legacy-only flags with clear errors.",
+   "total": 2.6
+  },
+  {
+   "pr_key": "triton-lang-triton-13137",
+   "repo": "triton-lang/triton",
+   "number": 13137,
+   "title": "[BACKEND] Preserve warp uniformity in thread predicates",
+   "url": "https://github.com/triton-lang/triton/pull/13137",
+   "one_liner": "Preserve warp uniformity hints in thread predicates to help ptxas generate efficient uniform branches.",
+   "total": 2.6
+  },
+  {
+   "pr_key": "vllm-project-vllm-68866",
+   "repo": "vllm-project/vllm",
+   "number": 68866,
+   "title": "[Bugfix][Scheduler] Admit external encoder cache hits after local compute is exhausted",
+   "url": "https://github.com/vllm-project/vllm/pull/68866",
+   "one_liner": "Fix scheduler to admit external encoder cache hits when local compute is exhausted, preventing missed loads.",
+   "total": 2.5
+  },
+  {
+   "pr_key": "vllm-project-vllm-71999",
+   "repo": "vllm-project/vllm",
+   "number": 71999,
+   "title": "[Bugfix][Qwen4Exp] Pass quant_config to the MTP lm_head",
+   "url": "https://github.com/vllm-project/vllm/pull/71999",
+   "one_liner": "Pass quant_config to MTP lm_head so quantized heads load, fixing startup failure with Qwen4 MTP.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-71959",
+   "repo": "vllm-project/vllm",
+   "number": 71959,
+   "title": "[Bugfix] Honor --disable-custom-all-reduce in MiniMax fused MoE finalize",
+   "url": "https://github.com/vllm-project/vllm/pull/71959",
+   "one_liner": "MiniMax M3 fused MoE finalize now honors --disable-custom-all-reduce, fixing sleep-mode checkpoint hangs.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-71851",
+   "repo": "vllm-project/vllm",
+   "number": 71851,
+   "title": "[Bugfix][RL] Lift and restore extensible KV cache allocator cap in release_physical/recommit",
+   "url": "https://github.com/vllm-project/vllm/pull/71851",
+   "one_liner": "Lifts and restores torch memory cap in extensible KV cache release/recommit, fixing memory release.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-70028",
+   "repo": "vllm-project/vllm",
+   "number": 70028,
+   "title": "[Perf] Qwen3.5: fuse block-FP8 (group-128) input quant into the input RMSNorm",
+   "url": "https://github.com/vllm-project/vllm/pull/70028",
+   "one_liner": "Fuses block-FP8 group-128 input quantization into the Qwen3.5/3.6 RMSNorm on NVIDIA, speeding up TPOT by 0.7–2.6%.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-63402",
+   "repo": "vllm-project/vllm",
+   "number": 63402,
+   "title": "[ROCm][Quantization] Add int8 lm_head quantization (per-channel and per-group-32) for RDNA (gfx11/gfx12)",
+   "url": "https://github.com/vllm-project/vllm/pull/63402",
+   "one_liner": "Adds int8 lm_head quantization kernels for ROCm RDNA GPUs, halving decode weight reads.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55547",
+   "repo": "sgl-project/sglang",
+   "number": 55547,
+   "title": "[Fix] kernels: Refuse adler32_items_checksum inputs its kernel would misread",
+   "url": "https://github.com/sgl-project/sglang/pull/55547",
+   "one_liner": "Add input validation to adler32_items_checksum to reject malformed tensors that would cause silent checksum mismatches.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55466",
+   "repo": "sgl-project/sglang",
+   "number": 55466,
+   "title": "[Fix] mimo-v2: [sglang-miles] Fold attention_value_scale only into the o_proj weights each load_weights call loads",
+   "url": "https://github.com/sgl-project/sglang/pull/55466",
+   "one_liner": "Fix MiMo V2 weight updates applying attention scale repeatedly, causing silent wrong o_proj weights.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55452",
+   "repo": "sgl-project/sglang",
+   "number": 55452,
+   "title": "[Feat] disaggregation: Suffix-only block scales and a prompt-only decode radix cache",
+   "url": "https://github.com/sgl-project/sglang/pull/55452",
+   "one_liner": "PD disaggregation now sends suffix-only KV scales and adds a prompt-only decode radix cache.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10180",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10180,
+   "title": "Keep Hybrid training working with Bridge wrappers and missing FLOP estimates",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10180",
+   "one_liner": "Fixes hybrid training stopping when Bridge wrappers hide decoders and when FLOPs estimates are missing.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-9631",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 9631,
+   "title": "Only access torch.jit.script on PyTorch < 2.2",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/9631",
+   "one_liner": "Fixes import error on PyTorch nightlies by deferring torch.jit.script access to PyTorch < 2.2 only.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "pytorch-pytorch-207425",
+   "repo": "pytorch/pytorch",
+   "number": 207425,
+   "title": "[ROCm] Faster topk on gfx1250: warp merge sort for many slices of up to 512 elements (#207425)",
+   "url": "https://github.com/pytorch/pytorch/pull/207425",
+   "one_liner": "Faster topk on gfx1250 by using warp merge sort for 400-512 element slices.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "pytorch-pytorch-207228",
+   "repo": "pytorch/pytorch",
+   "number": 207228,
+   "title": "[aot_autograd] Fix backward stream sync crashes on cross-stream gradients",
+   "url": "https://github.com/pytorch/pytorch/pull/207228",
+   "one_liner": "Fix AOTAutograd crashes when gradients for same input come from multiple streams by correcting stream wait and dead node handling.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "pytorch-pytorch-206736",
+   "repo": "pytorch/pytorch",
+   "number": 206736,
+   "title": "[ROCm] Statically typed converting copies, and vectorized-store strided gather copies on gfx1250 (#206736)",
+   "url": "https://github.com/pytorch/pytorch/pull/206736",
+   "one_liner": "Added vectorized and typed copy kernels on ROCm gfx1250, speeding up dtype conversions and strided gathers up to 8x.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "triton-lang-triton-13118",
+   "repo": "triton-lang/triton",
+   "number": 13118,
+   "title": "[Membar] Follow descriptors through branch arguments",
+   "url": "https://github.com/triton-lang/triton/pull/13118",
+   "one_liner": "Membar now follows descriptors through branch arguments to avoid unnecessary waits on private TMEM tiles.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23330",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23330,
+   "title": "[https://nvbugs/7191627][fix] Restrict CuteDSL NVFP4 FC1 output zeroing to dense all-to-all layouts",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23330",
+   "one_liner": "Restricts NVFP4 FC1 zeroing to dense layouts to avoid excessive write amplification on sparse all-to-all MoE.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-22882",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 22882,
+   "title": "[https://nvbugs/6965196][fix] Scope optional scales to SM90 CUTLASS W4A8 MoE",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/22882",
+   "one_liner": "Fix SM90 CUTLASS W4A8 MoE loader to only use identity scales for explicit false.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-22204",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 22204,
+   "title": "[None][feat] modeling_v2: Qwen3.8-27B-NVFP4 sm_120 tp1 target (qwen3_5)",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/22204",
+   "one_liner": "Adds NVFP4 custom kernels for Qwen3.8-27B on Blackwell, boosting throughput 1.3-2x.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33689",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33689,
+   "title": "ggml-et : fix inline-asm clobbers and constraints ",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33689",
+   "one_liner": "Fixed missing inline-asm clobbers and constraints in ET backend, preventing silent wrong outputs.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20040",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20040,
+   "title": "feat(operator): allow an opt-in backendFramework change on a DGD",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20040",
+   "one_liner": "Operator admission now rejects backend framework mismatches early, with an opt-in annotation to allow changes.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-71341",
+   "repo": "vllm-project/vllm",
+   "number": 71341,
+   "title": "[Perf][DP] Skip the DP coordinator address wait for IPC sockets",
+   "url": "https://github.com/vllm-project/vllm/pull/71341",
+   "one_liner": "Parallelizes DP coordinator startup with engine launch, reducing startup latency for multi-engine deployments.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-67559",
+   "repo": "vllm-project/vllm",
+   "number": 67559,
+   "title": "[KV Connector] Spec-driven TP slicing for NIXL",
+   "url": "https://github.com/vllm-project/vllm/pull/67559",
+   "one_liner": "NIXL KV transfer now slices cache pages by spec, enabling correct heterogeneous tensor-parallel KV exchange.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-55544",
+   "repo": "sgl-project/sglang",
+   "number": 55544,
+   "title": "[Perf] disaggregation: Build the KV checksum's item tables once and read items in pieces",
+   "url": "https://github.com/sgl-project/sglang/pull/55544",
+   "one_liner": "Prebuilds KV checksum item tables and splits reads into pieces, cutting digest time from 4ms to 0.25ms.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-55445",
+   "repo": "sgl-project/sglang",
+   "number": 55445,
+   "title": "[Perf] scheduler: Skip the multimodal materialization-error gather on a one-rank group",
+   "url": "https://github.com/sgl-project/sglang/pull/55445",
+   "one_liner": "Skips all_gather_object for single-rank scheduler groups, reducing per-request overhead in multimodal.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-9933",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 9933,
+   "title": "Port Bridge DeepSeek-V4 conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/9933",
+   "one_liner": "Ports DeepSeek-V4 bridge conversion with FP8/MXFP4 handling and extra-key export.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-8933",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 8933,
+   "title": "Add logit-space quantile balancing",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/8933",
+   "one_liner": "Adds opt-in logit-space quantile balancing for sigmoid MoE routers to improve expert selection resolution.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-207120",
+   "repo": "pytorch/pytorch",
+   "number": 207120,
+   "title": "[Dynamo] Use nominal types in is_function",
+   "url": "https://github.com/pytorch/pytorch/pull/207120",
+   "one_liner": "Dynamo's is_function now uses nominal type checks to avoid calling custom __class__.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "triton-lang-triton-13102",
+   "repo": "triton-lang/triton",
+   "number": 13102,
+   "title": "[Membar] Let independent global loads overlap WGMMA completion",
+   "url": "https://github.com/triton-lang/triton/pull/13102",
+   "one_liner": "Let independent global loads overlap WGMMA completion by refining memory barrier analysis.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "triton-lang-triton-13101",
+   "repo": "triton-lang/triton",
+   "number": 13101,
+   "title": "[Membar] Use a warp barrier when a store and load share a selected descriptor",
+   "url": "https://github.com/triton-lang/triton/pull/13101",
+   "one_liner": "Triton now uses warp barriers instead of CTA barriers when store/load share a select descriptor.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23147",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23147,
+   "title": "[TRTLLM-18379][feat] Carry executor proxy and rank-0 worker traffic as trtllm.engine.v1 frames over ZeroMQ",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23147",
+   "one_liner": "Adds opt-in protobuf v1 wire protocol for executor proxy and worker traffic over ZeroMQ.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33702",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33702,
+   "title": "qwen4exp : MTP eh_proj as one matmul over all streams and tokens",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33702",
+   "one_liner": "Reshapes MTP token streams into one matmul, cutting Qwen4 prefill overhead.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-72089",
+   "repo": "vllm-project/vllm",
+   "number": 72089,
+   "title": "[Perf][ROCm] RDNA3 W4A16 MoE: WMMA path for prefill",
+   "url": "https://github.com/vllm-project/vllm/pull/72089",
+   "one_liner": "Adds WMMA-based prefill path for W4A16 MoE on AMD RDNA3, boosting TTFT ~22%.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-71809",
+   "repo": "vllm-project/vllm",
+   "number": 71809,
+   "title": "[RL] Add an inproc weight transfer backend for in-process trainers",
+   "url": "https://github.com/vllm-project/vllm/pull/71809",
+   "one_liner": "Adds a 'local' weight-transfer backend for in-process trainers to use the standard reload lifecycle.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-70714",
+   "repo": "vllm-project/vllm",
+   "number": 70714,
+   "title": "[Perf][CPU] Save Gated DeltaNet checkpoints during BF16 prefill",
+   "url": "https://github.com/vllm-project/vllm/pull/70714",
+   "one_liner": "CPU prefill now saves Gated DeltaNet checkpoints, cutting TTFT up to 36% and fixing a chunked-prefill crash.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-55474",
+   "repo": "sgl-project/sglang",
+   "number": 55474,
+   "title": "[Fix] engine: Default TORCH_DIST_USE_NCCL2=0 instead of setting it in CI workflows",
+   "url": "https://github.com/sgl-project/sglang/pull/55474",
+   "one_liner": "Set TORCH_DIST_USE_NCCL2=0 by default in engine to prevent EPLB rebalance crash with torch 2.15.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-55143",
+   "repo": "sgl-project/sglang",
+   "number": 55143,
+   "title": "[Perf] [NVIDIA] diffusion: Exchange Ulysses Q/K/V in the attention backend's own format",
+   "url": "https://github.com/sgl-project/sglang/pull/55143",
+   "one_liner": "Speeds up Ulysses attention on fp8_fa_sm120 by exchanging Q/K/V in FP8 format, fixes meta tensor load failure.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10149",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10149,
+   "title": "Port Bridge Qwen4-Exp conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10149",
+   "one_liner": "Ports Qwen4-Exp model with QSA, gated residual, and n-gram embeddings into Megatron-LM.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "triton-lang-triton-13129",
+   "repo": "triton-lang/triton",
+   "number": 13129,
+   "title": "Revert \"[Membar] Separate cross-CTA memory accesses from notifications\"",
+   "url": "https://github.com/triton-lang/triton/pull/13129",
+   "one_liner": "Reverts a membar change that stalled Blackwell attention backward compilation.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23425",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23425,
+   "title": "[None][fix] Kimi K3.1: seed transferred KDA replay slots a bounded number of bytes at a time",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23425",
+   "one_liner": "Fix CUDA OOM in Kimi K3.1 by seeding KDA replay slots in bounded 8 MiB chunks.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33831",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33831,
+   "title": "hexagon: optimized Gated Delta Net and improved fusion",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33831",
+   "one_liner": "Optimized Hexagon GDN prefill and fusion, +19% throughput on Qwen3.5-4B 4K prefill.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-28494",
+   "repo": "ggml-org/llama.cpp",
+   "number": 28494,
+   "title": "rpc : add rdma_cm setup path for IB and iWARP",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/28494",
+   "one_liner": "Add rdma_cm fallback for native InfiniBand/iWARP and fix RNR timeout stalls in llama.cpp RPC.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-66927",
+   "repo": "vllm-project/vllm",
+   "number": 66927,
+   "title": "[Core][DP] Add a cost-based cross-DP prefill hold",
+   "url": "https://github.com/vllm-project/vllm/pull/66927",
+   "one_liner": "Adds optional cost-based cross-DP prefill hold for MoE serving, improving TTFT/ITL with no offline profiling.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-55598",
+   "repo": "sgl-project/sglang",
+   "number": 55598,
+   "title": "[Fix] hicache: Isolate the media hash extension from token-only builds",
+   "url": "https://github.com/sgl-project/sglang/pull/55598",
+   "one_liner": "Renamed HiCache native extension to isolate media hash builds, fixing missing get_media_hash errors.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-55487",
+   "repo": "sgl-project/sglang",
+   "number": 55487,
+   "title": "[Fix] scheduler: Report step time as the PD prefill busy counter again",
+   "url": "https://github.com/sgl-project/sglang/pull/55487",
+   "one_liner": "Revert inflated busy counter for disaggregated prefill engines to count step time again.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-52739",
+   "repo": "sgl-project/sglang",
+   "number": 52739,
+   "title": "[Perf] moe: Add H200 block-FP8 MoE configs for GLM-5.3-Flash TP8",
+   "url": "https://github.com/sgl-project/sglang/pull/52739",
+   "one_liner": "Add tuned H200 block-FP8 Triton MoE configs for GLM-5.3-Flash TP8, speeding it up ~10% end-to-end.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-52595",
+   "repo": "sgl-project/sglang",
+   "number": 52595,
+   "title": "[Perf] diffusion/ltx: Bit-exact LTX video VAE decode fast paths",
+   "url": "https://github.com/sgl-project/sglang/pull/52595",
+   "one_liner": "Fuse pixel-norm/SiLU and conv bias for bit-exact LTX-2.5 VAE decode, cutting decode time ~25%.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-48900",
+   "repo": "sgl-project/sglang",
+   "number": 48900,
+   "title": "[Feat] quantization: Route named layers to a second online quantization format",
+   "url": "https://github.com/sgl-project/sglang/pull/48900",
+   "one_liner": "Adds --quantization-overrides to route named layers to a different online quantization format for MiniMax-H3.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-42249",
+   "repo": "sgl-project/sglang",
+   "number": 42249,
+   "title": "[Fix] diffusion: Load only the requested quantization backend",
+   "url": "https://github.com/sgl-project/sglang/pull/42249",
+   "one_liner": "Diffusion quantization import now loads only the requested backend, reducing dependencies and cold-start cost.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10091",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10091,
+   "title": "Port Bridge Ling 2.0 conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10091",
+   "one_liner": "Adds Megatron Bridge conversion for Ling 2.0 MoE models with RoPE and MTP fixes.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-208167",
+   "repo": "pytorch/pytorch",
+   "number": 208167,
+   "title": "[CUDA] Keep pinned host allocation rounding within the cache limit",
+   "url": "https://github.com/pytorch/pytorch/pull/208167",
+   "one_liner": "Fix CUDA pinned allocator rounding to avoid cache misses when rounding exceeds the limit.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-207801",
+   "repo": "pytorch/pytorch",
+   "number": 207801,
+   "title": "[DTensor] Use the op's RuntimeSchemaInfo in the export TP transform",
+   "url": "https://github.com/pytorch/pytorch/pull/207801",
+   "one_liner": "Fix DTensor TP transform to pass runtime schema info and handle duplicate inputs.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-207800",
+   "repo": "pytorch/pytorch",
+   "number": 207800,
+   "title": "[DTensor] Make redistribute plans independent of earlier planner searches",
+   "url": "https://github.com/pytorch/pytorch/pull/207800",
+   "one_liner": "Fix DTensor redistribute planner caching so plans no longer depend on prior searches.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "triton-lang-triton-13119",
+   "repo": "triton-lang/triton",
+   "number": 13119,
+   "title": "[Membar] Keep slot and slice coordinates through nested views",
+   "url": "https://github.com/triton-lang/triton/pull/13119",
+   "one_liner": "Fix Membar to preserve subslice coordinates through nested views, avoiding unnecessary barriers.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "triton-lang-triton-13103",
+   "repo": "triton-lang/triton",
+   "number": 13103,
+   "title": "[Membar] Allow warp barriers for accesses to peer shared memory",
+   "url": "https://github.com/triton-lang/triton/pull/13103",
+   "one_liner": "Enables warp-level barriers for peer shared memory accesses instead of CTA barriers.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "triton-lang-triton-13067",
+   "repo": "triton-lang/triton",
+   "number": 13067,
+   "title": "[NVIDIA] Keep scalar polling loops converged in single-warp partitions",
+   "url": "https://github.com/triton-lang/triton/pull/13067",
+   "one_liner": "Keeps scalar polling loops converged in single-warp partitions to avoid expensive guards.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33778",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33778,
+   "title": "qwen4exp : normalize the MTP hidden input over the full hc*n_embd width",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33778",
+   "one_liner": "Fixed MTP normalization to apply over full hidden width, improving draft acceptance for Qwen4.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-70979",
+   "repo": "vllm-project/vllm",
+   "number": 70979,
+   "title": "[Renderer][Entrypoint] Move merging chat_params defaults into renderer.",
+   "url": "https://github.com/vllm-project/vllm/pull/70979",
+   "one_liner": "Move chat_params default merging and reasoning effort resolution into renderer, centralizing config handling.",
+   "total": 1.9
+  },
+  {
+   "pr_key": "vllm-project-vllm-71974",
+   "repo": "vllm-project/vllm",
+   "number": 71974,
+   "title": "[Perf][Qwen4Exp] Add SM121 TP=1 and TP=2 skinny GEMM plans for Qwen4-35B-A3B",
+   "url": "https://github.com/vllm-project/vllm/pull/71974",
+   "one_liner": "Adds CuTe skinny-GEMM plans for Qwen4-35B-A3B decode on SM121, cutting TPOT ~14%.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-71906",
+   "repo": "vllm-project/vllm",
+   "number": 71906,
+   "title": "[Perf][Qwen4Exp] Use the Triton HC up+gate-mix kernel on SM8x from 32 tokens",
+   "url": "https://github.com/vllm-project/vllm/pull/71906",
+   "one_liner": "Enables fused Triton HC up+gate-mix kernel on SM8x from 32 tokens, boosting Qwen4Exp throughput.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-71565",
+   "repo": "vllm-project/vllm",
+   "number": 71565,
+   "title": "[Perf][Model Loader] Enable direct weight reload by default in VLLM_RELOAD_MODE=auto",
+   "url": "https://github.com/vllm-project/vllm/pull/71565",
+   "one_liner": "Enable direct weight reload by default under VLLM_RELOAD_MODE=auto for faster reloads.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-71287",
+   "repo": "vllm-project/vllm",
+   "number": 71287,
+   "title": "[Spec Decode] Enable adaptive verification for HY4 Flash DFly",
+   "url": "https://github.com/vllm-project/vllm/pull/71287",
+   "one_liner": "Enables adaptive verification for HY4 Flash DFly spec decoding, boosting throughput up to 38%.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-68387",
+   "repo": "vllm-project/vllm",
+   "number": 68387,
+   "title": "[HY4 Flash] Capability 12 (DGX Spark) attention and ModelOpt NVFP4 experts",
+   "url": "https://github.com/vllm-project/vllm/pull/68387",
+   "one_liner": "Enables HY4 Flash on sm_120/sm_121 GPUs via FlashInfer sparse MLA with sink, and loads ModelOpt NVFP4 experts.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-59909",
+   "repo": "vllm-project/vllm",
+   "number": 59909,
+   "title": "[Core] Release the CUDA graph pool on sleep instead of backing it up",
+   "url": "https://github.com/vllm-project/vllm/pull/59909",
+   "one_liner": "Releases CUDA graph pool on sleep without CPU backup, reducing memory and copy overhead.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55540",
+   "repo": "sgl-project/sglang",
+   "number": 55540,
+   "title": "[Perf] scheduler: Stream a queued speculative decode result from the sampling barrier",
+   "url": "https://github.com/sgl-project/sglang/pull/55540",
+   "one_liner": "Stream queued speculative decode results earlier at grammar barrier to cut streamed chunk latency.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55393",
+   "repo": "sgl-project/sglang",
+   "number": 55393,
+   "title": "[Feat] [NPU] mHC: Use the fused mHC post kernel for DeepSeek V4.1 on Ascend A2",
+   "url": "https://github.com/sgl-project/sglang/pull/55393",
+   "one_liner": "DeepSeek V4.1 on Ascend A2 now uses fused mHC post kernel, boosting throughput ~4%.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55208",
+   "repo": "sgl-project/sglang",
+   "number": 55208,
+   "title": "[Feat] diffusion: Load ComfyUI fp8_scaled and fp8_e4m3fn transformer files",
+   "url": "https://github.com/sgl-project/sglang/pull/55208",
+   "one_liner": "Adds loading support for ComfyUI's older FP8 scaled and e4m3fn diffusion transformer files.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-54712",
+   "repo": "sgl-project/sglang",
+   "number": 54712,
+   "title": "[Perf] [SM90] gpt_oss: Use Marlin MXFP4 MoE runner and support block-sharded TP",
+   "url": "https://github.com/sgl-project/sglang/pull/54712",
+   "one_liner": "Switch gpt-oss MXFP4 MoE to Marlin runner on SM90 for faster decode; fix TP shard check.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-52991",
+   "repo": "sgl-project/sglang",
+   "number": 52991,
+   "title": "[Fix] [NPU] kvcache: Match DeepSeek V4 pool budget to physical allocations",
+   "url": "https://github.com/sgl-project/sglang/pull/52991",
+   "one_liner": "Fix NPU KV cache pool sizing to match physical row widths for DeepSeek V4 and V4.1.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-47340",
+   "repo": "sgl-project/sglang",
+   "number": 47340,
+   "title": "[Feat] mistral3: Support Nemotron 3.5 Rerank multimodal reranking",
+   "url": "https://github.com/sgl-project/sglang/pull/47340",
+   "one_liner": "Adds Nemotron 3.5 Rerank support for text/image reranking in SGLang servers.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10174",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10174,
+   "title": "cp: Keep TE operation-fuser grouped-MLP probability gradients determinis",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10174",
+   "one_liner": "Backports fix for deterministic MoE gradients with TE op-fuser.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10150",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10150,
+   "title": "fix(mfsdp): scope sorted rank range caching and share mesh helpers",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10150",
+   "one_liner": "Fix memory leak in experimental MFSDP by scoping sorted-rank cache to layout lifetime.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10088",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10088,
+   "title": "Port Bridge Sarvam conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10088",
+   "one_liner": "Adds Megatron bridge conversions for Sarvam 30B/105B, fixing config export bugs.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10001",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10001,
+   "title": "Port Bridge EXAONE 4.5 conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10001",
+   "one_liner": "Ports EXAONE 4.5 HF↔Megatron conversion, fixing prior bridge bugs in MTP, RoPE, and vision.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-207674",
+   "repo": "pytorch/pytorch",
+   "number": 207674,
+   "title": "[DTensor] Register a sharding strategy for _batch_norm_no_update",
+   "url": "https://github.com/pytorch/pytorch/pull/207674",
+   "one_liner": "Added a DTensor sharding strategy for _batch_norm_no_update, fixing an error in eval-mode batch norm.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23430",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23430,
+   "title": "[None][perf] Kimi K3.1: optional load-time FP8 conversion of the MLA decode projections",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23430",
+   "one_liner": "Adds optional load-time FP8 conversion of MLA decode projections for Kimi K3.1, speeding up low-load decode steps.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-21598",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 21598,
+   "title": "[None][feat] Add experimental resident checkpoint lifecycle controls",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/21598",
+   "one_liner": "Adds experimental opt-in engine controls for checkpoint/restore lifecycle coordination in TRT-LLM workers.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33810",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33810,
+   "title": "ggml-cpu : fix unused variable error in f8_e4m3 dot product",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33810",
+   "one_liner": "Fix unused variable build error on x86 without AVX2/AVX512 in f8_e4m3 dot product.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-70954",
+   "repo": "vllm-project/vllm",
+   "number": 70954,
+   "title": "[Feature][AuxOutput] Allow routed experts with decode context parallelism",
+   "url": "https://github.com/vllm-project/vllm/pull/70954",
+   "one_liner": "Enables routed-expert outputs with decode context parallelism, adding DCP support and parity tests.",
+   "total": 1.6
+  },
+  {
+   "pr_key": "sgl-project-sglang-55527",
+   "repo": "sgl-project/sglang",
+   "number": 55527,
+   "title": "[Test] load-snapshot: Re-send the final snapshot while polling in test_read_returns_latest",
+   "url": "https://github.com/sgl-project/sglang/pull/55527",
+   "one_liner": "Fixes a flaky ZMQ_CONFLATE test by re-sending the final snapshot during polling.",
+   "total": 1.6
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33734",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33734,
+   "title": "models: early token crop before gate/o_proj in last layer for 5 gated-attn architectures",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33734",
+   "one_liner": "Moves token crop earlier in 5 gated-attention models, saving redundant projections in prefill.",
+   "total": 1.6
+  },
+  {
+   "pr_key": "vllm-project-vllm-71852",
+   "repo": "vllm-project/vllm",
+   "number": 71852,
+   "title": "[Bugfix] Resolve --max-model-len auto when the config has no length key",
+   "url": "https://github.com/vllm-project/vllm/pull/71852",
+   "one_liner": "Fix --max-model-len auto to use default 2048 for models without a config length key, avoiding startup crash.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-67381",
+   "repo": "vllm-project/vllm",
+   "number": 67381,
+   "title": "[ROCm][Muse Spark] Online fp8_per_channel dense linears on gfx950",
+   "url": "https://github.com/vllm-project/vllm/pull/67381",
+   "one_liner": "Adds online FP8 per-channel dense linears for Muse Spark on gfx950, improving decode latency.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-65520",
+   "repo": "vllm-project/vllm",
+   "number": 65520,
+   "title": "[Model] Nemotron-3.5-Transcribe: support ReplaySSM",
+   "url": "https://github.com/vllm-project/vllm/pull/65520",
+   "one_liner": "Enables ReplaySSM flag for Nemotron-3.5-Transcribe, fixing startup error for card's serve commands.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55627",
+   "repo": "sgl-project/sglang",
+   "number": 55627,
+   "title": "[Fix] diffusion: Pass a single generate prompt to sampling params as a string",
+   "url": "https://github.com/sgl-project/sglang/pull/55627",
+   "one_liner": "Fix CLI generation for MiniMax-H3-Image by passing a single prompt as a string instead of a list.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55448",
+   "repo": "sgl-project/sglang",
+   "number": 55448,
+   "title": "[Fix] rust-server: Lay out unpublished multimodal features as the worker would",
+   "url": "https://github.com/sgl-project/sglang/pull/55448",
+   "one_liner": "Fix rust-server multimodal features to use shared memory layout when some features are published.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55265",
+   "repo": "sgl-project/sglang",
+   "number": 55265,
+   "title": "[Feat] diffusion: Support LingBot-VLA-2.0.",
+   "url": "https://github.com/sgl-project/sglang/pull/55265",
+   "one_liner": "Adds LingBot-VLA-2.0 diffusion model support with custom Triton kernels.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-52910",
+   "repo": "sgl-project/sglang",
+   "number": 52910,
+   "title": "[Feat] [NVIDIA] beam: Serve NVFP4 Beam on RTX PRO 6000 (SM120)",
+   "url": "https://github.com/sgl-project/sglang/pull/52910",
+   "one_liner": "Enables Beam 1.0 NVFP4 on RTX PRO 6000 by allowing flashinfer_cutlass on SM120.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-47383",
+   "repo": "sgl-project/sglang",
+   "number": 47383,
+   "title": "[Feat] [NPU] attention: Add native LIM and CopySFA KV offload",
+   "url": "https://github.com/sgl-project/sglang/pull/47383",
+   "one_liner": "Adds native LIM and CopySFA KV offload for Ascend NPU DSA serving with split CKV512/KPE64 host cache.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10085",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10085,
+   "title": "Port Bridge Nemotron Omni conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10085",
+   "one_liner": "Adds Nemotron Omni HF-to-Megatron conversion via the bridge.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "pytorch-pytorch-208208",
+   "repo": "pytorch/pytorch",
+   "number": 208208,
+   "title": "[inductor] Keep unsupported reductions off a mix-order outer side",
+   "url": "https://github.com/pytorch/pytorch/pull/208208",
+   "one_liner": "Fix inductor scheduler to reject unsupported mix-order reduction fusions that caused compilation errors.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "pytorch-pytorch-205859",
+   "repo": "pytorch/pytorch",
+   "number": 205859,
+   "title": "[inductor] Change FlyDSL wgrad/GEMM/GroupGEMM to use xcc_count property.",
+   "url": "https://github.com/pytorch/pytorch/pull/205859",
+   "one_liner": "FlyDSL GEMM kernels now use device xcc_count instead of hard-coded 8, improving tile order on partitioned AMD GPUs.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23417",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23417,
+   "title": "[None][perf] Kimi K3.1: optional sharded MoE head for decode steps of 33 to 96 rows",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23417",
+   "one_liner": "Adds optional sharded MoE head for Kimi K3.1 decode steps, cutting step latency by up to 1.3ms.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23411",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23411,
+   "title": "[None][perf] Kimi K3.1: optional load-time FP8 conversion of the KDA projections only",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23411",
+   "one_liner": "Adds optional load-time FP8 conversion of KDA projections in Kimi K3.1, reducing decode latency 1-4% at low batch.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33786",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33786,
+   "title": "model : apply control vectors in qwen4exp",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33786",
+   "one_liner": "Add control vector application to qwen4exp model so --control-vector works.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33448",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33448,
+   "title": "perf(rocm): tune Vega20 MMVQ-to-MMQ batch crossover for speculative v…",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33448",
+   "one_liner": "Tuned Vega20 MMVQ-to-MMQ batch crossover, speeding up quantized inference by up to 38.6%.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-31736",
+   "repo": "ggml-org/llama.cpp",
+   "number": 31736,
+   "title": "ggml-cpu: add SVE implementation of ggml_gemv_q5_K_8x8_q8_K",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/31736",
+   "one_liner": "Adds SVE-256 Q5_Kx8 kernel, boosting Graviton3 decode up to 1.84x.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19907",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19907,
+   "title": "fix(skills): harden dynamo-interconnect-check read-only verdict, script summary, and evals",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19907",
+   "one_liner": "Fix false-pass summary in interconnect-check script and harden skill docs/security.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55546",
+   "repo": "sgl-project/sglang",
+   "number": 55546,
+   "title": "[Fix] rust-server: Accept client request IDs up to 4096 bytes",
+   "url": "https://github.com/sgl-project/sglang/pull/55546",
+   "one_liner": "Raised Rust server request ID limit from 256 to 4096 bytes to match Python's behavior.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-54953",
+   "repo": "sgl-project/sglang",
+   "number": 54953,
+   "title": "[Refactor] [AMD] kda: Use the native SGLang JIT loader on gfx950",
+   "url": "https://github.com/sgl-project/sglang/pull/54953",
+   "one_liner": "Refactor gfx950 KDA kernels to use SGLang's JIT loader, avoiding rebuilds from absolute paths.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-51606",
+   "repo": "sgl-project/sglang",
+   "number": 51606,
+   "title": "[Perf] minimax-m3: Leave SMs for the shared experts forked beside MegaMoE",
+   "url": "https://github.com/sgl-project/sglang/pull/51606",
+   "one_liner": "Reserve SMs for shared experts in MiniMax-M3 MegaMoE decode graphs to avoid starvation, improving throughput ~2%.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10146",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10146,
+   "title": "[MFSDP v2] batch contiguous peer buffer views",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10146",
+   "one_liner": "Batch peer buffer view creation using Tensor.split for faster unpadded FSDP all-gather/reduce-scatter.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-207627",
+   "repo": "pytorch/pytorch",
+   "number": 207627,
+   "title": "[cuDNN] Skip the varlen backward Q copy on cuDNN 9.29+",
+   "url": "https://github.com/pytorch/pytorch/pull/207627",
+   "one_liner": "Skip Q copy in cuDNN varlen backward when cuDNN backend version is 9.29+.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-203497",
+   "repo": "pytorch/pytorch",
+   "number": 203497,
+   "title": "[SM110] Wire up FP4 scaled_mm cases to SM110",
+   "url": "https://github.com/pytorch/pytorch/pull/203497",
+   "one_liner": "Enable FP4 scaled_mm on SM110 GPUs, extending matmul support to Blackwell.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "triton-lang-triton-11085",
+   "repo": "triton-lang/triton",
+   "number": 11085,
+   "title": "[Rubin][Gluon] Add TMA validity checking support",
+   "url": "https://github.com/triton-lang/triton/pull/11085",
+   "one_liner": "Adds TMA validity checking via mbarrier reportPredicate for async copies.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23429",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23429,
+   "title": "[None][perf] Kimi K3.1: optional MoE changes for decode steps of up to 32 rows",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23429",
+   "one_liner": "Optional MoE kernel fusion, prefetch, and TP8xEP1 layout for Kimi K3.1 decode, off by default.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23428",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23428,
+   "title": "[None][perf] Kimi K3.1: optional push-only CTAs for the whole push of the fused Helix value exchange",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23428",
+   "one_liner": "Adds optional dedicated pusher CTAs to speed up Helix value exchange kernel on Blackwell.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23426",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23426,
+   "title": "[None][perf] Kimi K3.1: optional pushed o_proj all-reduce for FP8 projections and at attn_res block borders",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23426",
+   "one_liner": "Adds optional fused all-reduce push for FP8 o_proj and attn_res borders on Kimi K3.1, off by default.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20087",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20087,
+   "title": "fix(bench): a request the router has queued holds no saturation admission slot",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20087",
+   "one_liner": "Fix saturation selection bench stalling when router queues requests.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10175",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10175,
+   "title": "cp: Complete DSv4 determinism port for packed THD/CP on core_r0.21.0",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10175",
+   "one_liner": "Backports DSv4 determinism fix for packed THD/CP to core_r0.21.0.",
+   "total": 1.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-72081",
+   "repo": "vllm-project/vllm",
+   "number": 72081,
+   "title": "[Core][Mamba] Restrict prefix_cache_retention_interval to 0 or None for Mamba models",
+   "url": "https://github.com/vllm-project/vllm/pull/72081",
+   "one_liner": "Restrict prefix cache retention interval to 0 or None for Mamba models, preventing misleading semantics.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-72079",
+   "repo": "vllm-project/vllm",
+   "number": 72079,
+   "title": "[Perf][Qwen4Exp] One tile per stream and scalar injection in hc_combine_norm",
+   "url": "https://github.com/vllm-project/vllm/pull/72079",
+   "one_liner": "Optimized Qwen4 hc_combine_norm kernel with scalar injection and one tile per stream.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-71398",
+   "repo": "vllm-project/vllm",
+   "number": 71398,
+   "title": "[ROCm][Bugfix] Stop probing Mooncake EP on ROCm and shorten optional-import warnings",
+   "url": "https://github.com/vllm-project/vllm/pull/71398",
+   "one_liner": "Stop Mooncake EP probe on ROCm and shorten optional-import warnings to one line.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-55460",
+   "repo": "sgl-project/sglang",
+   "number": 55460,
+   "title": "[Feat] metrics: Count the requests a retraction aborts with HTTP 503",
+   "url": "https://github.com/sgl-project/sglang/pull/55460",
+   "one_liner": "Adds a counter for requests aborted with HTTP 503 during KV cache retraction.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-55455",
+   "repo": "sgl-project/sglang",
+   "number": 55455,
+   "title": "[Perf] pd: Let a sharded KV sender take prefill send indices asynchronously",
+   "url": "https://github.com/sgl-project/sglang/pull/55455",
+   "one_liner": "Allow opt-in PD sharded KV senders to filter shard indices asynchronously after copy event, reducing scheduler wait.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-54580",
+   "repo": "sgl-project/sglang",
+   "number": 54580,
+   "title": "[Feat] rust-server: Make the per-request media byte budget configurable",
+   "url": "https://github.com/sgl-project/sglang/pull/54580",
+   "one_liner": "Adds env knob to set per-request media byte budget in Rust multimodal server.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10151",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10151,
+   "title": "Port Bridge GLM-5 conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10151",
+   "one_liner": "Adds GLM-5 Hugging Face to Megatron conversion bridge with FP8 support.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-9965",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 9965,
+   "title": "[recipes] Add shared native pretraining recipe helpers",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/9965",
+   "one_liner": "Adds shared pretraining recipe helpers for Bridge configs, with new Llama 3 8B defaults.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-207677",
+   "repo": "pytorch/pytorch",
+   "number": 207677,
+   "title": "[DTensor] Let DebugMode stringify redistribute plans that do not follow a shard order",
+   "url": "https://github.com/pytorch/pytorch/pull/207677",
+   "one_liner": "Fix DebugMode stringification of redistribute plans with non-shard-order placements to avoid spurious errors.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-207673",
+   "repo": "pytorch/pytorch",
+   "number": 207673,
+   "title": "[DTensor] Accept transpose of a 0-d tensor and register transpose_copy",
+   "url": "https://github.com/pytorch/pytorch/pull/207673",
+   "one_liner": "Fixed DTensor transpose and transpose_copy for 0-d tensors.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-206741",
+   "repo": "pytorch/pytorch",
+   "number": 206741,
+   "title": "[ROCm] Use 16-byte input vectors for 1-byte any/all reductions along the contiguous dim on gfx1250 (#206741)",
+   "url": "https://github.com/pytorch/pytorch/pull/206741",
+   "one_liner": "Speeds up any/all reductions on ROCm gfx1250 by using 16-byte vector loads for contiguous bool rows.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-205402",
+   "repo": "pytorch/pytorch",
+   "number": 205402,
+   "title": "[5/N][c10d][xccl2] Port the XCCL engine: gather, scatter and all-to-all collectives",
+   "url": "https://github.com/pytorch/pytorch/pull/205402",
+   "one_liner": "Adds gather, scatter, all-to-all collectives to XCCL backend for Intel GPUs.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23427",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23427,
+   "title": "[None][perf] Kimi K3.1: a switch for the row limit of the attn_res early trigger",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23427",
+   "one_liner": "Adds an env var to tune early-trigger row limit in Kimi K3.1 attention residual kernels.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23416",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23416,
+   "title": "[None][perf] Kimi K3.1: sharded MoE head and runner sort kernels for 33 to 96 rows",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23416",
+   "one_liner": "Adds sharded MoE head kernels for Kimi K3.1 decode, but nothing calls them yet.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23013",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23013,
+   "title": "[TRTLLM-18291][refactor] Retire MiniMax-H3 Modeling V1 and run DeCo-Attention on V2",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23013",
+   "one_liner": "Retire MiniMax-H3 V1, move DeCo-Attention to V2, add padding rejections.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-22127",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 22127,
+   "title": "[#22125][fix] Name max_batch_size in the V2 Mamba GPU quota error",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/22127",
+   "one_liner": "Improves V2 Mamba GPU quota error to name max_batch_size and feasible value.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33805",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33805,
+   "title": "ui: stop the microphone button from prompting for access on hover in Safari",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33805",
+   "one_liner": "Fixed Safari/iOS hover triggering microphone permission prompt in the voice UI.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20119",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20119,
+   "title": "feat(operator): [cherry-pick 1.8.0] allow an opt-in backendFramework change on a DGD (#20040)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20119",
+   "one_liner": "Adds opt-in backend framework change for DynamoGraphDeployments and earlier validation.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-53505",
+   "repo": "sgl-project/sglang",
+   "number": 53505,
+   "title": "[Refactor] hisparse: Share the allocator extend, last-loc and free paths in the base class",
+   "url": "https://github.com/sgl-project/sglang/pull/53505",
+   "one_liner": "Shared hisparse allocator extend/free paths in base class; no behavior change.",
+   "total": 0.9
+  },
+  {
+   "pr_key": "pytorch-pytorch-206276",
+   "repo": "pytorch/pytorch",
+   "number": 206276,
+   "title": "[mkldnn][21/N] Port ideep::tensor, engine and stream into ATen",
+   "url": "https://github.com/pytorch/pytorch/pull/206276",
+   "one_liner": "Ports ideep tensor, engine, and stream into ATen, removing the ideep submodule dependency.",
+   "total": 0.9
+  },
+  {
+   "pr_key": "vllm-project-vllm-71866",
+   "repo": "vllm-project/vllm",
+   "number": 71866,
+   "title": "[Qwen4][XPU] Enable Qwen4 MoE",
+   "url": "https://github.com/vllm-project/vllm/pull/71866",
+   "one_liner": "Enables Qwen4 MoE inference on Intel XPU with tests and CI coverage.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10189",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10189,
+   "title": "cp: Pin cuTile launch autotuning through the autotune policy",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10189",
+   "one_liner": "Backport: bind cuTile autotuning to Megatron's tuning policy for sm103 and determinism.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10178",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10178,
+   "title": "cp: Accept the Transformer Engine GDN backend in deterministic mode",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10178",
+   "one_liner": "Backports support for Transformer Engine GDN backend in deterministic mode for Megatron-LM.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10083",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10083,
+   "title": "Port Bridge MiniMax-M3 conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10083",
+   "one_liner": "Ports MiniMax-M3 HF to Megatron-LM bridge with conversion, builders, and tests.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10043",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10043,
+   "title": "refactor(training): migrate mixed-precision and communication-overlap convenience configs",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10043",
+   "one_liner": "Migrates mixed-precision and communication-overlap configs into Megatron-LM training container.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-208290",
+   "repo": "pytorch/pytorch",
+   "number": 208290,
+   "title": "[CUDA] Restore CUDAContext.h include in CudssHandlePool.cpp",
+   "url": "https://github.com/pytorch/pytorch/pull/208290",
+   "one_liner": "Restored missing include to fix cuDSS-enabled builds.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33753",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33753,
+   "title": "ui: one model list with folded quants, dictation from its microphone, and the model beside the chat form",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33753",
+   "one_liner": "Reworked web UI model selector, dictation, and chat form layout.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33678",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33678,
+   "title": "opencl: add f16 fill",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33678",
+   "one_liner": "Adds f16 fill support to OpenCL backend for Qwen4 FA.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19905",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19905,
+   "title": "fix(skills): harden dynamo-router-starter instructions, evals, and --timeout flag",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19905",
+   "one_liner": "Adds missing --timeout flag and hardens router starter skill docs and evals.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55446",
+   "repo": "sgl-project/sglang",
+   "number": 55446,
+   "title": "[Feat] disaggregation: Trace the phases of the overlap decode loop under detailed annotations",
+   "url": "https://github.com/sgl-project/sglang/pull/55446",
+   "one_liner": "Adds profiling spans for overlap decode loop phases in disaggregated serving.",
+   "total": 0.6
+  },
+  {
+   "pr_key": "sgl-project-sglang-53826",
+   "repo": "sgl-project/sglang",
+   "number": 53826,
+   "title": "[Refactor] pd: Parse Mooncake and shared legacy control messages into typed structs",
+   "url": "https://github.com/sgl-project/sglang/pull/53826",
+   "one_liner": "Refactors disaggregation control message parsing into typed codecs; no behavior change.",
+   "total": 0.6
+  },
+  {
+   "pr_key": "pytorch-pytorch-208185",
+   "repo": "pytorch/pytorch",
+   "number": 208185,
+   "title": "[CPP FakeTensor] Add is_python_fake_tensor / is_python_fake_tensor_mode (#208185)",
+   "url": "https://github.com/pytorch/pytorch/pull/208185",
+   "one_liner": "Refactors FakeTensor isinstance checks into explicit helpers with no behavior change.",
+   "total": 0.6
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19913",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19913,
+   "title": "docs(skills): prepare deploy-dynamo-recipe for NVSkills validation",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19913",
+   "one_liner": "Docs-only update making a deployment skill self-contained for catalog validation.",
+   "total": 0.6
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19906",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19906,
+   "title": "fix(skills): harden troubleshoot-dynamo read-only guardrails, output template, and evals",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19906",
+   "one_liner": "Hardens Dynamo troubleshooting skill with read-only guardrails and structured output template.",
+   "total": 0.6
+  },
+  {
+   "pr_key": "vllm-project-vllm-72007",
+   "repo": "vllm-project/vllm",
+   "number": 72007,
+   "title": "[Recipe] Qwen4-35B-A3B: verify B200",
+   "url": "https://github.com/vllm-project/vllm/pull/72007",
+   "one_liner": "Verified Qwen4-35B-A3B recipe on B200 with full 1M context and pass-key retrieval.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-71822",
+   "repo": "vllm-project/vllm",
+   "number": 71822,
+   "title": "[Recipe] Add HY4 MXFP4 deployment recipe",
+   "url": "https://github.com/vllm-project/vllm/pull/71822",
+   "one_liner": "Adds a deployment recipe for the HY4 MXFP4 model variant.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-70894",
+   "repo": "vllm-project/vllm",
+   "number": 70894,
+   "title": "[Compile] Fix compile warning `csrc/hy_v4_ihc_kernels.cu`",
+   "url": "https://github.com/vllm-project/vllm/pull/70894",
+   "one_liner": "Removed unused constants in hy_v4_ihc kernel to fix compile warnings.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-55447",
+   "repo": "sgl-project/sglang",
+   "number": 55447,
+   "title": "[Feat] mem_cache: Name the pool config class a KVCacheConfigurator builds",
+   "url": "https://github.com/sgl-project/sglang/pull/55447",
+   "one_liner": "Adds a property so loaders can rebuild the exact MemoryPoolConfig subclass type.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-55222",
+   "repo": "sgl-project/sglang",
+   "number": 55222,
+   "title": "[Doc] cookbook: Use --reasoning-parser auto and --tool-call-parser auto for Qwen4-35B-A3B",
+   "url": "https://github.com/sgl-project/sglang/pull/55222",
+   "one_liner": "Switch Qwen4 cookbook and CLI examples to auto reasoning/tool parser flags.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10008",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10008,
+   "title": "Port Bridge K-EXAONE conversion into MLM",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10008",
+   "one_liner": "Adds Megatron bridge conversion for K-EXAONE MoE models.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-9051",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 9051,
+   "title": "Keep the global aux loss gradient independent of DP size",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/9051",
+   "one_liner": "Fixed MoE global aux loss gradient scaling under data parallelism in Megatron-LM training.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-208175",
+   "repo": "pytorch/pytorch",
+   "number": 208175,
+   "title": "[dynamo] Move guards.py's guard check specs into _guard_check_specs.py",
+   "url": "https://github.com/pytorch/pytorch/pull/208175",
+   "one_liner": "Refactors guard check spec code into a new private module with no behavior change.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-208174",
+   "repo": "pytorch/pytorch",
+   "number": 208174,
+   "title": "[dynamo] Move guards.py's guard-source lookup into _guard_source_lookup.py",
+   "url": "https://github.com/pytorch/pytorch/pull/208174",
+   "one_liner": "Refactor moving guard-source lookup helpers into a new private module without changing behavior.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33714",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33714,
+   "title": "ggml-cpu: split f8_e4m3 into generic and arch-specific impl",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33714",
+   "one_liner": "Splits F8 E4M3 quantization kernel into arch-specific implementations with generic fallback.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20105",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20105,
+   "title": "chore(trtllm): align sidecar examples on one EPD-capable nightly",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20105",
+   "one_liner": "Aligns TensorRT-LLM sidecar example image pins and docs on one nightly.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-71884",
+   "repo": "vllm-project/vllm",
+   "number": 71884,
+   "title": "[Refactor] Remove dead code in models",
+   "url": "https://github.com/vllm-project/vllm/pull/71884",
+   "one_liner": "Removed dead code from many model files without changing behavior.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-71431",
+   "repo": "vllm-project/vllm",
+   "number": 71431,
+   "title": "[Refactor][MoE] Use FlashInfer's public expert-weight accessor",
+   "url": "https://github.com/vllm-project/vllm/pull/71431",
+   "one_liner": "Switches FlashInfer MoE-EP to public weight accessor, keeping fallback for older versions.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-53957",
+   "repo": "sgl-project/sglang",
+   "number": 53957,
+   "title": "[Chore] ci: Update test est_time values",
+   "url": "https://github.com/sgl-project/sglang/pull/53957",
+   "one_liner": "Update estimated test durations in CI config to improve test partitioning.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-208173",
+   "repo": "pytorch/pytorch",
+   "number": 208173,
+   "title": "[dynamo] Move guards.py's guards-state pickling support into _guards_pickle_support.py",
+   "url": "https://github.com/pytorch/pytorch/pull/208173",
+   "one_liner": "Moved guards-state pickling helpers into a private module; no behavior change.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-208172",
+   "repo": "pytorch/pytorch",
+   "number": 208172,
+   "title": "[dynamo] Move aot_compile.py's guard-scope resolution into _aot_guard_scope.py",
+   "url": "https://github.com/pytorch/pytorch/pull/208172",
+   "one_liner": "Moves aot_compile guard-scope resolution to new private module, no functional change.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-208171",
+   "repo": "pytorch/pytorch",
+   "number": 208171,
+   "title": "[dynamo] Move aot_compile.py's guard-failure wording into _aot_guard_failures.py",
+   "url": "https://github.com/pytorch/pytorch/pull/208171",
+   "one_liner": "Moved guard-failure wording code into a private module; no behavior change.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23188",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23188,
+   "title": "[https://nvbugs/7182710][fix] Refresh cold-tier example name pools",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23188",
+   "one_liner": "Renamed example name pools to pass source compliance scan in cold-tier accuracy script.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-33795",
+   "repo": "ggml-org/llama.cpp",
+   "number": 33795,
+   "title": "ui: Exa's current logo for its suggested MCP server, readable in dark mode",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/33795",
+   "one_liner": "Updated Exa MCP icon to current brand with dark-mode support in chat UI.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20125",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20125,
+   "title": "build(deps): [cherry-pick 1.8.0] upgrade AIPerf to 0.14.0 (#20027)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20125",
+   "one_liner": "Upgrades AIPerf to 0.14.0 in benchmark and container dependencies.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19916",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19916,
+   "title": "docs(skills): prepare dynamo-frontend-benchmark for NVSkills validation",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19916",
+   "one_liner": "Docs-only update preparing a benchmark skill for NVSkills validation; no runtime effect.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19915",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19915,
+   "title": "docs(skills): prepare dynamo-agent-harness for NVSkills validation",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19915",
+   "one_liner": "Adds documentation and evaluation files for agent harness skill.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19914",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19914,
+   "title": "docs(skills): prepare find-serving-recipe for NVSkills validation",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19914",
+   "one_liner": "Docs-only update to prepare find-serving-recipe skill for NVSkills catalog signing.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19904",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19904,
+   "title": "docs(skills): clear schema advisories on profile-with-nsight-operator",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19904",
+   "one_liner": "Fixes schema validation in Nsight operator skill docs; no runtime effect.",
+   "total": 0.0
+  }
+ ],
+ "noise_count": 21,
+ "failed_repos": [
+  "LMCache/LMCache",
+  "kvcache-ai/Mooncake"
+ ]
+}

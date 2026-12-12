@@ -1,0 +1,1112 @@
+{
+ "date": "2026-12-09",
+ "entries": [
+  {
+   "rank": 1,
+   "pr": {
+    "repo": "ai-dynamo/dynamo",
+    "number": 16875,
+    "title": "feat(kv-router): cut hybrid matches and hint chains at recurrent state checkpoints",
+    "body": "### Overview\n\nFixes #16794. Builds on #16876, which is merged. Hybrid routing now credits each worker only through a matching recurrent checkpoint: for example, a worker with two attention blocks but a checkpoint at block one receives one block of reusable credit. Transfer hints and prediction merges respect the same boundary.\n\n### Key Changes\n\nHigh complexity: more than 900 new core lines across the new prefix-evaluation/observer modules alone, excluding tests, documentation, comments and whitespace.\n\n**Production code is 3,821 of the 13,408 added lines (28%); tests are 7,007 (52%).**\n\n| Added lines at `a7ec01245`, against `main` at `e6f30acdd` | 13,408 | Share |\n|---|---:|---:|\n| Production code | 3,821 | 28% |\n| Tests | 7,007 | 52% |\n| Benchmark code (`lib/bench`) | 838 | 6% |\n| Comments and blank lines in production files | 1,523 | 11% |\n| Documentation | 219 | 2% |\n\nA Rust line counts as a test line when it is in a test file or inside a `#[cfg(test)]` item.\n\n- [Checkpoint table](https://github.com/ai-dynamo/dynamo/blob/doxu/kv-router-ssm-groups/lib/router/kv-indexer/src/kv_cache_groups.rs): one 48-byte record per checkpoint hash holds its Device workers and its lower-tier owners, behind a filter that is rebuilt larger off the event threads.\n- [Evaluators](https://github.com/ai-dynamo/dynamo/blob/doxu/kv-router-ssm-groups/lib/router/kv-indexer/src/forward_prefix.rs) (general path: [`hybrid_prefix.rs`](https://github.com/ai-dynamo/dynamo/blob/doxu/kv-router-ssm-groups/lib/router/kv-indexer/src/hybrid_prefix.rs)): a lookup walks the attention tree once and cuts each hybrid worker's credit at its deepest matching checkpoint, read after the walk.\n- [Lookup integration](https://github.com/ai-dynamo/dynamo/blob/doxu/kv-router-ssm-groups/lib/router/kv-indexer/src/lookup.rs): the side merge, transfer hints and predict-on-route keep that boundary. `IndexerQueryRequest::max_reusable_blocks` is a new public field, so a 1.7 struct literal needs `..Default::default()`.\n\nDesign detail: [Hybrid Workers: Recurrent Checkpoints](https://github.com/ai-dynamo/dynamo/blob/doxu/kv-router-ssm-groups/lib/router/kv-indexer/src/README.md#hybrid-workers-recurrent-checkpoints) (Checkpoint table, Device filter, Evaluators, Limit).\n\nFollow-ups to #16876, from review threads opened here while the two PRs were stacked. They do not change how the router uses checkpoints, so a reviewer of the router change can skip them:\n\n- `611161cbc`: the KV event normalizer filters a recurrent store that repeats a hash or names its own parent (`reason=\"recurrent_duplicate_hash\"`) before it takes an event ID. It used to publish an empty removal. The state agent skips it like the other recurrent filter reasons.\n- `f9b3e1be0`: the Metrics Catalog lists the fifteen filter reasons of `dynamo_component_kv_publisher_zmq_filtered_events_total`.\n- `257d99ac6`: the KV publisher README says that the batching timeout triggers a flush and is not a maximum wait.\n- `3a3480641`: the vLLM reference page says that recurrent checkpoint events need the worker's local indexer.\n\n### Validation\n\n| Case | Before | Current result |\n|---|---|---|\n| Attention depth exceeds recurrent checkpoint | Overcredits reusable prefix | Score and hint chain stop at a complete checkpoint. |\n| Side merge or lower-tier continuation | Can retain credit beyond usable state | The side merge skips a worker that declared a hybrid layout, and a lower-tier walk continues from the worker's checkpoint, so the valid boundary holds. |\n| Hybrid rank announced by its first checkpoint store, or restored from a dump | Its attention blocks could be indexed before the rank was listed, and a lookup credited them as a dense worker's | The store that lists a rank is applied before the rank's attention blocks are delivered. A dump replay queues its checkpoint stores and waits once. |\n| Hybrid rank removed | Unlisted while its attention blocks remained, so they were credited in full | Its attention blocks go first and the rank is unlisted last. |\n| Predicted Device checkpoint above the confirmed one, with a lower tier | The blocks between the two were credited on Device and again as lower-tier hits | Credited once: a lower tier's hits count from the predicted checkpoint. A routing decision the overlay rejects leaves no prediction. |\n| Qwen3.5-4B and Qwen3.5-27B, asymmetric cache, 96 routed requests each | Picked the worker with the usable checkpoint in 50/96 and 42/96 | Picked it in 96/96 and 96/96. |\n| Official GLM-5.3 FP8, MLA attention control | Repeat/extend requests reused 2,048 tokens | Same reuse; no GLM cache-reuse improvement demonstrated. |\n\n**Key tests.**\n\n| Test | Regression it catches |\n|---|---|\n| `forward_device_through_the_tree_matches_an_independent_oracle` | A wrong resume point from the forward evaluator: 640 workers through the concurrent tree with random checkpoints, DP ranks, dense workers and limits, against an oracle built from the stored data alone. |\n| `built_indexer_predicts_the_checkpoint_of_a_routed_hybrid_worker` | Predictions off on the frontend: it goes through `indexer::build` with one and two event threads. |\n| `a_prediction_is_read_within_its_lifetime_and_range` | A prediction read after its lifetime ends or outside the lookup's range. The table is read at chosen instants, with no sleep. |\n| `a_retired_registration_takes_no_prediction` | A prediction landing on a registration that was just retired. |\n| `a_remote_primary_takes_the_caller_s_hashes_when_no_side_indexer_reads_them` | A copy of the request's hashes where `main` moves them. |\n| `bounded_forward_presence_matches_general_caps_and_keeps_dense_coverage` | The two evaluators disagreeing under a request limit, or the limit capping a dense worker. |\n| `declared_hybrid_workers_keep_a_remote_primary_s_score_through_the_side_merge` | Rejected hybrid credit coming back after a side merge on a remote primary. |\n| `a_side_score_counts_for_a_worker_whose_layout_is_not_declared_yet` | States the one window where it can: before the frontend has reconciled a new worker's layout. |\n| `a_crowded_device_filter_is_rebuilt_larger_and_stays_exact`, `device_filter_rebuilds_lose_no_concurrent_update`, `a_device_filter_rebuild_keeps_the_changes_made_around_its_walk` | A rebuilt Device filter that misses a holder, never clears a slot, or loses an update made before, during or after the rebuild's walk. |\n| `forward_device_equal_signature_settles_survivors_without_reading_members` | The forward evaluator reading a record's members when its count and fingerprint already equal the survivors'. It also states what a collision does: the worker the record does not hold is credited with the others. |\n| `lower_tier_hits_and_hint_sources_are_settled_by_one_pass` | A tier's hint sources settled in a second walk, or a worker that has hits and is also a hint's source getting one answer for both ranges. |\n| `only_a_worker_s_registration_or_unlisting_replaces_the_snapshot` | The worker summaries copied by anything but a worker's registration or unlisting: a checkpoint event, a clear, a cache owner's registration or a repeated declaration. |\n| `a_call_that_names_many_ranks_publishes_one_snapshot`, `a_declaration_of_many_owners_is_one_task_per_lane` | A registration or removal pass that copies the worker summaries once per rank, on a remote primary or on a checkpoint lane. |\n| `a_burst_of_first_events_registers_its_owners_with_one_snapshot` | A burst of first events, as a recovery dump on a standalone indexer is, publishing one registry snapshot per owner. |\n| `a_replaced_snapshot_is_freed_by_the_next_publish` | A replaced registry snapshot freed on a request thread by the lookup that held it last. |\n| `query_leaves_the_final_tokens_block_out_for_a_hybrid_worker` | The standalone indexer's `/query` crediting a hybrid worker with the block that holds the prompt's final token. |\n| `mooncake_routed_open_loop_credits_predicted_checkpoints` | The benchmark's predict-on-route mode not reaching predicted checkpoints. |\n| `a_hybrid_rank_is_listed_before_its_attention_blocks_are_indexed`, `a_removed_hybrid_rank_stays_listed_until_its_attention_blocks_are_gone`, `a_replayed_dump_s_checkpoints_are_applied_when_the_replay_returns` | A hybrid rank read as a dense worker: its attention blocks indexed before the rank is listed, the rank unlisted while they remain, or a recovery that takes its cursor before the dump's checkpoints are applied. |\n| `a_replayed_fleet_dump_lists_its_ranks_with_one_snapshot`, `a_replayed_dump_lists_its_owners_with_one_snapshot`, `a_peer_s_dump_restores_hybrid_ranks` | A dump replay that waits for each rank's first checkpoint store, so a peer's dump of a fleet publishes one registry snapshot per rank; or a peer recovery that brings a hybrid rank back as a dense one. |\n| `a_replay_keeps_the_order_of_events_that_are_not_in_a_dump_s` | A replay that moves a checkpoint event ahead of a clear or of an earlier checkpoint event of the same rank. |\n| `a_predicted_device_checkpoint_is_not_credited_again_on_a_lower_tier`, `a_rejected_routing_decision_predicts_no_checkpoint` | Predicted Device blocks credited again as a lower tier's hits, or a prediction left by a routing decision the overlay rejected. |\n\n**Routing on real models.** Two TP1 vLLM workers on B200, 96 routed requests per build. In every request both workers match the same attention prefix, and one of them can resume from a deeper checkpoint. Cache hit rate is engine-reported cached prompt tokens over prompt tokens.\n\n| Model | Build | Picked the usable worker | Cache hit rate | Mean TTFT |\n|---|---|---:|---:|---:|\n| Qwen3.5-4B | main | 50/96 | 44.5% | 43.7 ms |\n| Qwen3.5-4B | this stack | 96/96 | 88.0% | 28.8 ms |\n| Qwen3.5-27B | main | 42/96 | 45.6% | 108.6 ms |\n| Qwen3.5-27B | this stack | 96/96 | 83.3% | 46.9 ms |\n\nPer scenario, mean TTFT falls 31–40% on 4B and 36–69% on 27B; the gain grows with the shared history that a wrong pick prefills again. With 128 output tokens, per-user output speed on 27B rose from 35.3 to 37.7 tokens/s at one user and did not change at 4 or 8 users, where decode load decides the choice.\n\n**AgentX.** Head `0c24db52c` (vLLM 0.34.0), 8 TP1 Qwen3.5 workers on GB200, InferenceX AgentX at 256 concurrent sessions, 900 s per run. Both settings run this PR's image on the same nodes. They differ in one switch: whether the workers publish recurrent checkpoints (`DYN_VLLM_RECURRENT_KV_EVENTS`), which is what lets the router cut a match at a checkpoint. Each setting ran twice, in the order checkpoint-aware, attention-only, attention-only, checkpoint-aware; each cell gives both runs. No request failed.\n\n| | Checkpoint-aware routing (switch on) | Attention-only routing (switch off) |\n|---|---:|---:|\n| Requests finished | 9,163 and 9,096 | 8,708 and 8,801 |\n| Output tokens per second | 6,269 and 6,236 | 5,948 and 6,048 |\n| Prompt tokens read from cache | 64.07% and 63.76% | 60.95% and 61.95% |\n| Cached tokens the engine reused, of those the router expected | 99.6% and 99.7% | 90.6% and 91.3% |\n| TTFT p50 | 575 ms and 548 ms | 716 ms and 674 ms |\n| TTFT p90 | 2,226 ms and 2,256 ms | 2,430 ms and 2,463 ms |\n| Router lookup per request, mean | 18.5 µs and 20.0 µs | 12.4 µs and 12.2 µs |\n| Router overhead per request, mean | 199 µs and 204 µs | 193 µs and 189 µs |\n\n- Router lookup and overhead are the means of the frontend's `dynamo_router_overhead_indexer_find_matches_ms` and `dynamo_router_overhead_total_ms` histograms over a run.\n- GPU tier only: the deployment has no offload connector. At 512 concurrent sessions an earlier run found no difference between the settings, because TTFT is queue time there.\n\n**Lookup cost.** Mooncake keep-up replay through the router's `Indexer` on `b45bea8fd`: 128 workers and 128 query lanes on one 124-vCPU node, jemalloc 5.3.0 preloaded with the frontend's options. Each cell is the ratio of lookup latency to the dense lookup on `main` in the same job (p50 / p99 / p99.9), paired per repeat, median over repeats. \"Dense\" means no hybrid worker.\n\n| Path | Checkpoints | This head against main | p50 on this head |\n|---|---|---|---:|\n| Device only | None (the hybrid gate alone) | 1.15 / 1.13 / 1.15 | 4.5 µs |\n| Device only | End of each stored run | 1.69 / 1.80 / 3.01 | 6.7 µs |\n| Device only | Every block | 1.76 / 1.52 / 1.63 | 7.2 µs |\n| With a host tier | None | 1.34 / 1.14 / 1.11 | 84.9 µs |\n| With a host tier | End of each stored run | 1.72 / 1.31 / 1.24 | 108.0 µs |\n| With a host tier | Every block | 1.63 / 1.18 / 1.15 | 98.1 µs |\n\n- A dense lookup on this head costs what it costs on `main`: 1.01 / 1.01 / 0.96 Device only and 0.98 / 1.00 / 0.98 with a host tier (3.9 µs and 63.2 µs on `main`).\n- Six repeats per cell; four for every block, which needs a longer window to keep up. Every run in the table kept up.\n- \"End of each stored run\" is the nearest this trace offers to vLLM's default retention. The every-block cells hold 2.1 M live (worker, checkpoint) memberships, about eight per slot of the Device filter, so they run with the filter saturated.\n- The table predates the changes of 2026-12-01 below; the replay behind it has no predict-on-route overlay and no real engine.\n\n**Lookup cost at 2,048 workers, and with predict-on-route.** Same replay and allocator, 48 s window, three interleaved repeats per cell, every run kept up. Lookup latency at p50 / p99 / p99.9. \"Before\" is `a83ab42bc`; \"after\" adds one Device set per checkpoint record, the growing filter and the one-edge observer hook (`81ed8e0d9`).\n\n| Workers | Cell | Before | After |\n|---:|---|---|---|\n| 2,048 | Dense | 29.8 / 100 / 142 µs | 29.9 / 101 / 144 µs |\n| 2,048 | Checkpoint at the end of each stored run | 61.9 / 221 / 321 µs | 59.5 / 210 / 296 µs |\n| 2,048 | Same, with a predict-on-route side indexer | 551 / 2,265 / 2,701 µs | 370 / 1,941 / 2,265 µs |\n| 128 | Checkpoint at the end of each stored run | 7.03 / 34.6 / 82.2 µs | 6.79 / 33.1 / 73.6 µs |\n| 128 | Checkpoint on every block | 7.21 / 29.7 / 47.7 µs | 7.13 / 27.7 / 42.4 µs |\n| 128 | End of each stored run, with a host tier | 114.7 / 771 / 1,948 µs | 107.3 / 772 / 1,929 µs |\n\n- A dense lookup with a side indexer costs 81.6 / 254 / 479 µs at 2,048 workers, so 52 µs of the predict-on-route row at p50 is the side merge that `main` already does. The same row was 1,251 / 2,171 / 2,940 µs on the head reviewed on 2026-11-30.\n- The Device filter grew from 2^18 to 2^20 slots in the 2,048-worker hybrid cells and to 2^22 with a checkpoint on every block (2.1 M live memberships).\n- The predict-on-route cells do not credit identical work: blocks credited agree to 0.05%, and the lookups that credit any differ by 11%. A slower lookup runs later in a keep-up replay and sees more of the trace.\n- The later cost items (`c83781bc9`: continuations handed to the lower-tier query, a reserved block index, a guard-based read view) were measured the same way against the commit before them. With a host tier at 128 workers the hybrid lookup went from 106.2 to 100.9 µs at p50 (lower in 3 of 3 pairs) with the tail unchanged; at 2,048 workers nothing moved beyond 2%.\n- Review round 3 (`29b170939`: one registry probe per candidate on the general path, the walked chain read in place) was measured the same way. With a predict-on-route side indexer at 2,048 workers the lookup went from 382.3 to 360.3 µs at p50 (lower in 3 of 3 pairs), tail unchanged; the 128-worker host-tier cell and the dense cells did not move.\n- The worker summaries are a copy-on-write map again (`85d24c4de`). `1a5dd542d` had moved the registry into maps updated in place, so a lookup took a `DashMap` shard lock per candidate. Measured the same way against `5204ea23e`, the commit before it, at 2,048 workers:\n\n  | Cell | `5204ea23e` | `85d24c4de` |\n  |---|---|---|\n  | Dense | 29.9 / 101 / 145 µs | 29.8 / 98.5 / 136 µs |\n  | Checkpoint at the end of each stored run | 136.9 / 412 / 599 µs | 54.6 / 197 / 270 µs |\n  | Same, 512-token blocks and a host tier | 705.0 / 1,334 / 1,705 µs | 545.4 / 1,045 / 1,343 µs |\n  | Same, with a predict-on-route side indexer | 568.8 / 2,250 / 2,662 µs | 348.3 / 1,964 / 2,263 µs |\n\n  The three hybrid cells are lower in 3 of 3 pairs. The copy is paid by a worker's registration and by its unlisting. On one thread, 2,048 registrations take 67 ms in all and 2,048 removals 140 ms (0.5 ms and 30 ms at `5204ea23e`); at 8,192 workers they take 1.07 s and 2.33 s (2 ms and 0.47 s).\n- A call publishes one registry snapshot however many ranks it names, and a worker's summary is one shared allocation (`5fbd872f8`). The layout reconciler names a pass's ranks in one call, and a checkpoint lane takes its owners as one task. A lane also registers the owners of its queued first events with one snapshot, looking up to 4096 tasks ahead, so a recovery dump on a standalone indexer does not publish once per rank: `Indexer::replay_dump` queues the dump's checkpoint stores and waits once, and peer recovery replays through it (`bc46783ca`). A removal still publishes once per task. The snapshot a publish replaces is kept in `RegistryWriter::replaced` until a later publish finds no lookup holding it: one extra snapshot is alive between publishes, and a lookup does not free one on its own thread. One thread, to register all ranks / to remove them:\n\n  | Ranks | `85d24c4de`, rank by rank | `5fbd872f8`, rank by rank | `5fbd872f8`, one call |\n  |---:|---|---|---|\n  | 2,048 | 66.7 ms / 140.0 ms | 23.8 ms / 53.6 ms | 0.40 ms / 0.22 ms |\n  | 8,192 | 1,069 ms / 2,339 ms | 368 ms / 891 ms | 2.2 ms / 1.2 ms |\n\n  Lookups, measured the same way against `85d24c4de`: p50 is 1.1–4.5% lower in 3 of 3 pairs in each of the four cells, and p99 and p99.9 stay within 4% either way.\n- A rebuild of the Device filter no longer parks the checkpoint events (`c72fcd40b`, `1bd1a49df`). Overloaded replay at `1bd1a49df`, 750 ms window, a checkpoint on every block, three runs per row:\n\n  | Workers | Live Device sets | Rebuilds finished | Time per rebuild | Gate held | Slots at the end | Lanes drained in |\n  |---:|---:|---|---:|---:|---:|---:|\n  | 128 | 2,096,884 | 4 / 4 / 4 | 196–1,268 ms | 32–60 µs | 2^22 | 78.3–79.2 s |\n  | 2,048 | 33,552,289 | 7 / 6 / 7 | 322–5,069 ms | 32–99 µs | 2^25 | 83.3–84.8 s |\n\n  With the gate held for a rebuild's whole walk the lanes drained in 76.7–77.4 s and 78.4–80.6 s, so the drain is 2% and 5% longer: the rebuild shares the directory shards with the events. The overloaded replay does not keep up by design.\n- Host tier, keep-up replay, lookup p50 / p99 before `6aa2a963b` and at `d9ebc81fb`, where one pass per tier settles the workers' hits and the hint sources:\n\n  | Cell | Before | `d9ebc81fb` |\n  |---|---:|---:|\n  | 128 workers, cache owners | 149.9 / 876 µs | 147.6 / 822 µs |\n  | 2,048 workers, 512-token blocks | 749.1 / 1,455 µs | 746.5 / 1,456 µs |\n  | The same, a checkpoint on every block | 784.9 / 2,978 µs | 784.1 / 2,671 µs |\n- The hybrid cells measured at `6aa2a963b` and later (the `85d24c4de`, `5fbd872f8`, `1bd1a49df` and `d9ebc81fb` tables) ran with the checkpoint lanes on the query issuer's CPU: the replay started them after it pinned its coordinator there. `d03312955` starts them before the pin. Those cells were not measured again.\n- Not measured: predict-on-route on a real engine.\n\nThe two-worker model numbers were measured on 2026-11-13, before this branch was ported onto the router crate split: `c3df5f98e` (main) and `fe5ec4eb6` (the forward evaluator before the port and the review fixes of 2026-11-17). The per-user speed run used `c27ab4401`, an earlier commit of this PR that picked the same workers in the routing test. They were not re-measured on the current head; the AgentX blocks ran on `0c24db52c`, and each lookup table names the commits it was measured on. Samples are small and fixed, so these are workload-specific observations. The GLM-5.3 row is from an earlier run of this PR (one TP8 worker on eight B200s, 27 requests per arm) and was not repeated.\n\n### Issues and Ongoing Work\n\n- Fixes #16794. #16876 is merged (`48809be7a`); this PR targets `main` and holds a merge of it. #19320 (stacked on this PR) and #19400 (now on `main`) still use the per-group interface and the paths from before the crates moved under `lib/router/`; they need the same update. Related: #15555, vllm-project/vllm#62613 and ai-dynamo/kvcr#103.\n- Overlapping work: #18098 adds an opt-in, in-process Device-only checkpoint cap; this stack also carries the event contract, standalone/remote routing, tiered hints and prediction caps. #12169 proposes a broader group taxonomy; this stack implements the restricted vLLM common-unit Mamba contract. #17232 addresses cache-owner group-kind removal safety.\n- MLA attention was already supported before this stack; GLM is the attention control. The demonstrated routing benefit is for Qwen's recurrent checkpoints.\n- Model runs cover Device events with prefill tracking disabled. Default Side and CPU-offload performance on a real engine remain unmeasured; unit/integration coverage does not substitute for live validation of those paths.\n- Presence follows best-effort, per-record freshness rather than a query-wide snapshot. A concurrent removal after a record has been read can affect the next query; no generation certificate or final proof fence is claimed.\n- A rank is listed as hybrid before its attention blocks are indexed and unlisted after they are gone. A lookup reads that registry once, so one lookup that straddles a rank's announcement or removal can still read the rank as a dense worker.\n- The task that delivers the first checkpoint store of an unlisted rank waits until the checkpoint lane has applied it: 0.18–0.58 ms with idle lanes at 2,048–8,192 listed ranks, as the round-14 review measured, and the lane's backlog when it has one. In the hybrid Mooncake replay (48 cores, 8 lanes, 128 declared workers) the wait is 39–237 µs median and at most 19 ms while the lanes keep up, which includes the overloaded 750 ms replay with `store-end`. Only `every-block` gets behind: the wait reaches about 2 s in the 12 s replay and is 1.2–10.5 s in the overloaded one, where the lanes end 9–11.5 s behind. On the event-plane path one task reads every publisher of a scope, so all of them wait. A rank that the layout reconciler declared first does not wait: a store of a listed rank takes 2–7 µs median, also behind a backlog. Binding a rank's KV source after its layout is declared would remove the wait. How often an announcement comes first in a deployment is not measured.\n- With a remote indexer, the frontend caps a hybrid worker from the layouts the workers declare. Until it has reconciled a new worker's layout, the side indexer's score counts for that worker as for a dense one.\n- The forward evaluator settles the surviving workers by comparing their count and the walk's 64-bit fingerprint of them with the checkpoint record's. Two different worker sets of one size collide with probability about 2^-64 per comparison, and a collision credits a survivor at a checkpoint it does not hold.\n- No new Rust package dependency is introduced. Further reduction of hybrid lookup overhead remains ongoing.\n\n<details>\n<summary>Pull Request Checklist</summary>\n\n- [x] I used Dynamo's `/pr-checklist` skill.\n\n</details>\n\n\n\n\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai -->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **New Features**\n  * Added experimental recurrent-checkpoint events for supported hybrid vLLM models, enabling routers and indexers to account for recurrent state when matching prompts.\n  * Hybrid-worker match credit is capped at confirmed checkpoints; dense-worker matching remains unchanged. Prompt-based queries now limit reusable blocks to the prompt’s reusable prefix.\n  * Added benchmark options and reporting for router lookups, recurrent checkpoints, and predicted routing.\n* **Documentation**\n  * Added configuration guidance, compatibility requirements, routing behavior, and benchmark instructions for recurrent checkpoints.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->\n\n\n\n",
+    "author": "luckyq",
+    "url": "https://github.com/ai-dynamo/dynamo/pull/16875",
+    "labels": [
+     "documentation",
+     "size/XXL",
+     "backend::vllm",
+     "feat",
+     "router"
+    ],
+    "files": [
+     "components/src/dynamo/vllm/README.md",
+     "docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md",
+     "docs/fern/pages/developer-guide/knowledge-base/modular-components/router/standalone-indexer.md",
+     "docs/fern/pages/reference/backends/vllm-configuration.mdx",
+     "docs/fern/pages/reference/general/releases/deprecations.mdx",
+     "docs/fern/pages/reference/observability/metrics-catalog.mdx",
+     "lib/backends/common/src/kv_publisher/README.md",
+     "lib/bench/kv_router/INDEXER_BENCH.md",
+     "lib/bench/kv_router/mooncake_bench.rs",
+     "lib/bench/kv_router/mooncake_open_loop.rs",
+     "lib/bench/kv_router/mooncake_recurrent.rs",
+     "lib/bench/kv_router/mooncake_shared.rs",
+     "lib/bench/tests/mooncake_trace.rs",
+     "lib/router/host/src/lib.rs",
+     "lib/router/kv-events/AGENTS.md",
+     "lib/router/kv-events/src/zmq_wire/convert.rs",
+     "lib/router/kv-events/src/zmq_wire/mod.rs",
+     "lib/router/kv-events/src/zmq_wire/tests.rs",
+     "lib/router/kv-indexer/AGENTS.md",
+     "lib/router/kv-indexer/src/README.md",
+     "lib/router/kv-indexer/src/api.rs",
+     "lib/router/kv-indexer/src/backend.rs",
+     "lib/router/kv-indexer/src/checkpoint_lanes.rs",
+     "lib/router/kv-indexer/src/concurrent_radix_tree_compressed/README.md",
+     "lib/router/kv-indexer/src/concurrent_radix_tree_compressed/matches.rs",
+     "lib/router/kv-indexer/src/concurrent_radix_tree_compressed/mod.rs",
+     "lib/router/kv-indexer/src/concurrent_radix_tree_compressed/node.rs",
+     "lib/router/kv-indexer/src/concurrent_radix_tree_compressed/tests.rs",
+     "lib/router/kv-indexer/src/concurrent_radix_tree_compressed/types.rs",
+     "lib/router/kv-indexer/src/concurrent_radix_tree_compressed/worker_set.rs",
+     "lib/router/kv-indexer/src/forward_prefix.rs",
+     "lib/router/kv-indexer/src/host.rs",
+     "lib/router/kv-indexer/src/hybrid_prefix.rs",
+     "lib/router/kv-indexer/src/kv_cache_groups.rs",
+     "lib/router/kv-indexer/src/kv_indexer.rs",
+     "lib/router/kv-indexer/src/lib.rs",
+     "lib/router/kv-indexer/src/local.rs",
+     "lib/router/kv-indexer/src/lookup.rs",
+     "lib/router/kv-indexer/src/lower_tier.rs",
+     "lib/router/kv-indexer/src/lower_tier_indexers.rs",
+     "lib/router/kv-indexer/src/match_observer.rs",
+     "lib/router/kv-indexer/src/pruning.rs",
+     "lib/router/kv-indexer/src/radix_tree.rs",
+     "lib/router/kv-indexer/src/recording.rs",
+     "lib/router/kv-indexer/src/testing.rs",
+     "lib/router/kv-indexer/src/thread_pool.rs",
+     "lib/router/kv-router/src/services/indexer/recovery.rs",
+     "lib/router/kv-router/src/services/indexer/server.rs",
+     "lib/router/kv-router/tests/standalone_indexer_http.rs",
+     "lib/router/kv-state-agent/src/state_agent.rs",
+     "lib/router/scheduler/src/overlap_refresh.rs",
+     "lib/router/scheduler/src/queue.rs",
+     "lib/router/scheduler/src/queue/refresh.rs",
+     "lib/router/scheduler/src/selection/core/queries.rs",
+     "lib/router/scheduler/src/selection/core/run.rs",
+     "lib/router/scheduler/src/selection/core/tests.rs",
+     "lib/router/state-sync/src/indexer/mod.rs",
+     "lib/router/state-sync/src/indexer/recovery/state_agent.rs",
+     "lib/router/state-sync/src/indexer/recovery/target.rs",
+     "lib/router/state-sync/src/indexer/remote.rs"
+    ],
+    "files_truncated": false,
+    "additions": 13408,
+    "deletions": 1037,
+    "merged_at": "2026-12-09T23:30:56Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "KV router now cuts hybrid worker credit at recurrent checkpoints, fixing overcredit and misrouting.",
+    "impact": 4,
+    "impact_why": "Fixes silent overcrediting causing wrong cache reuse and misrouting for hybrid models.",
+    "reach": 3,
+    "reach_why": "Affects KV router users with recurrent checkpoint models like GLM and Qwen MLA.",
+    "lesson": 4,
+    "lesson_why": "Checkpoint-aware cache reuse is essential for hybrid attention architectures.",
+    "silent_wrong_output": true
+   },
+   "total": 3.7,
+   "related": [],
+   "research": {
+    "headline": "KV router overcredited hybrid-model prefixes, pulling KV pages the engine discards",
+    "why_it_matters": "On hybrid (Mamba/GDN + attention) models the router scored attention depth only, picked workers without SSM state and oversized transfer hints; correct-worker picks rose from 50/96 to 96/96 on Qwen3.5-4B.",
+    "lesson": "Credit a hybrid worker only up to its deepest recurrent checkpoint, not its attention match; apply one cap across device, lower tiers and side-merge overlays, and read checkpoint records outside tree guards.",
+    "what_changed": {
+     "text": "Hybrid routing now credits each worker only through a matching recurrent checkpoint: for example, a worker with two attention blocks but a checkpoint at block one receives one block of reusable credit. Side merges, transfer hints and lower-tier continuations honor the same boundary; AgentX runs show 99.6% of expected cached tokens reused (was 90.6%) at a lookup cost of 18.5 µs mean versus 12.4 µs.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/16875",
+     "quote": "Hybrid routing now credits each worker only through a matching recurrent checkpoint: for example, a worker with two attention blocks but a checkpoint at block one receives one block of reusable credit."
+    },
+    "who_is_affected": {
+     "text": "Hybrid models (Qwen3.5, Mamba/GDN plus attention) using the KV router with prefix caching; the checkpoint cut needs workers publishing recurrent checkpoint events (DYN_VLLM_RECURRENT_KV_EVENTS=1). Dense-only deployments are unaffected.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/16875#discussion",
+     "quote": "Dense-only deployments take the old branches, since the residency table only activates after a tagged event."
+    },
+    "surfaced": {
+     "text": "On Qwen3.5-4B with two H100s, a shared system prompt first fork scored 3 reusable blocks in the router while the engine reused 0, so pages were transferred and discarded.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/issues/16794",
+     "quote": "shared system prompt, first fork | 3 blocks | 0 | 3 pages (57 MB) pulled and discarded"
+    },
+    "reporting_issue": {
+     "text": "Issue ai-dynamo/dynamo#16794 reported that overlap scores and KVCR transfer hints for hybrid models count attention blocks the engine cannot reuse, and asked for credit to cut at the all-groups-present boundary.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/issues/16794",
+     "quote": "Overlap score, `effective_prefill_tokens` and hint chains cut at that boundary."
+    },
+    "root_cause": {
+     "text": "Ingress filtered out every non-main-attention KV event, so the index held attention block hashes only and had no record of where recurrent (SSM) state existed.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/issues/16794",
+     "quote": "ZmqEventNormalizer::filter_reason (zmq_wire/mod.rs) returns NonMainAttentionKind for every known kv_cache_spec_kind other than full, MLA or sink attention"
+    },
+    "fix": {
+     "text": "PR #16875, on top of #16876's checkpoint presence table, caps each hybrid worker's credit at its deepest matching checkpoint across device, lower tiers, side merges and transfer hints; mean lookup cost rose from 12.4 µs to 18.5 µs.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/16875",
+     "quote": "a lookup walks the attention tree once and cuts each hybrid worker's credit at its deepest matching checkpoint, read after the walk."
+    },
+    "regression_test": {
+     "text": "The PR adds an oracle test over the concurrent tree, plus end-to-end tests pinning 96/96 correct-worker picks on Qwen3.5-4B and Qwen3.5-27B.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/16875",
+     "quote": "A wrong resume point from the forward evaluator: 640 workers through the concurrent tree with random checkpoints, DP ranks, dense workers and limits, against an oracle built from the stored data alone."
+    },
+    "affected_versions": {
+     "text": "The overcredit was measured on Dynamo ea23e51; any build before this PR's merge scores hybrid workers by attention depth alone.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/issues/16794",
+     "quote": "Qwen3.5-4B, attention block 576, Dynamo ea23e51, KVCR v0.1.1, 2×H100."
+    },
+    "idea": {
+     "text": "Credit a hybrid worker only up to the rightmost block where all recurrent groups hold state, mirroring vLLM's own hybrid hit rule: a contiguous attention hit ending at the deepest complete recurrent checkpoint.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/16875#discussion",
+     "quote": "The cut rule matches vLLM's hybrid hit: a contiguous attention hit, then the rightmost state in every Mamba group at or below it."
+    },
+    "benchmarks": {
+     "text": "Two B200 TP1 workers, 96 routed requests: Qwen3.5-4B cache hit rate 44.5% to 88.0% and mean TTFT 43.7 to 28.8 ms; Qwen3.5-27B 45.6% to 83.3% and 108.6 to 46.9 ms.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/16875",
+     "quote": "Picked it in 96/96 and 96/96."
+    },
+    "tradeoffs": {
+     "text": "Checkpoint-aware lookups cost more: AgentX mean lookup 18.5 µs versus 12.4 µs attention-only, and hybrid cells at 2,048 workers reach roughly 60 µs p50 versus 30 µs dense. No GLM-5.3 cache-reuse gain was demonstrated.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/16875",
+     "quote": "Same reuse; no GLM cache-reuse improvement demonstrated."
+    },
+    "how_to_enable": {
+     "text": "Set DYN_VLLM_RECURRENT_KV_EVENTS=1 on workers running a hybrid model with prefix caching and the mamba cache in align mode; the router needs the worker's local indexer for checkpoint events.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/issues/19320",
+     "quote": "Worker: `DYN_VLLM_RECURRENT_KV_EVENTS=1` plus `--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":1}'`"
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 2,
+   "pr": {
+    "repo": "kvcache-ai/Mooncake",
+    "number": 6194,
+    "title": "[P2PStore] Fix TinyLFU FrequencySketch bit-aliasing and reset bookkeeping",
+    "body": "## Description\n\nFix bit-aliasing, table sizing, and reset size-bookkeeping bugs in `FrequencySketch` (used by both the event-driven P2P tiered-cache scheduler and DataManager V2's `OrderedBlockIndex`).\n\n*(Split out as a standalone fix from #6146; the follow-up `MultiLRU` eviction changes will be submitted separately.)*\n\n### What went wrong\n\n1. **16× bit-aliasing on power-of-two capacities & unreachable auto-reset**: `table_` allocated `capacity / 4` 64-bit words and indexed them with `cell = h % table_.size()` and `nibble = h & 15`. Whenever `table_.size()` is a power of two (including the default `sketch_capacity = 65536`), `cell` and `nibble` reuse the low 4 bits, leaving 15 of the 16 nibbles in every 64-bit word permanently unreachable. Under default settings, `size_` stalls around `~78.5k` (well below `sample_size = 655,360`), `ResetLocked()` never triggers, reachable counters latch at `15`, and unseen keys all estimate as `15` (`very_hot`). At `capacity = 1`, all 4 rows also share the same 16 nibbles inside word 0, causing cross-row self-collision on a single key.\n2. **4× undersized table relative to `W = 10 * C`**: Even without bit-aliasing, `capacity / 4` words gives only `capacity` counters per row for `sample_size = 10 * capacity`, pushing pre-reset average counter load to `10.0` (instead of Caffeine's `2.5`) and inflating warm/hot false positives. Also, `capacity == 0` derived `sample_size_ = 0`, disabling automatic decay.\n3. **Reset size accounting**: `ResetLocked()` computed `(size_ >> 1) - (odd >> 2)` instead of `(size_ - (odd >> 2)) >> 1`, over-subtracting odd-counter truncation by 2× (and accumulated popcounts in `uint32_t`).\n\n### Summary of changes\n\n- **`frequency_sketch.h`**:\n  - Partition each 64-bit word disjointly across the 4 rows (`nibble = (row << 2) | (h & 3)`, `cell = (h >> 2) % table_.size()`), eliminating both power-of-two bit-aliasing and `capacity = 1` cross-row self-collision.\n  - Allocate `max(1, capacity)` 64-bit words (`4 * capacity` counters per row; `512 KiB` at default `65536`, matching Caffeine's `1 word / capacity` and `W = 10 * C`), derive default `sample_size_` from `table_.size()` so `capacity == 0` still decays, and saturate `FixedDecayPolicy::FromCapacity` cleanly without overflow.\n  - Fix `ResetLocked()` to subtract `odd >> 2` before halving using a 64-bit accumulator with underflow protection, and add `reset_count()` / `NonZeroCounterCount()` observability helpers.\n- **`tinylfu_sketch_test.cpp`**: Update the memory-size expectation and add regression tests for `FixedDecayPolicy::FromCapacity` boundaries, `capacity = 0/1` self-collision & decay, all-16-nibble reachability on power-of-two capacity, default auto-reset + false-positive bounds, and odd-counter reset bookkeeping.\n- **`tiered_backend_config_example.md`**: Update the `sketch_capacity` description to reflect `max(1, capacity)` 64-bit words (`512 KiB` at default `65536`).\n\n### Before vs. after (`FrequencySketch(65536)`, probing 10,000 unseen keys)\n\n| Checkpoint | Before (`da1be82`) | After |\n|---|---|---|\n| Table memory | 128 KiB (`16,384` words, 1/16 nibbles reachable) | 512 KiB (`65,536` words, all 16/16 nibbles reachable) |\n| Peak pre-reset (`655,359` unique keys) | `size=78,473`, `resets=0`, `warm(>=3)=100%`, `hot(>=8)=100%`, `sat(15)=100%` | `size=655,359`, `resets=0`, `warm(>=3)=4.52%`, `hot(>=8)=0%`, `sat(15)=0%` |\n| After `700,000` unique keys | `size=78,473`, `resets=0`, `warm=100%`, `hot=100%`, `sat(15)=100%` | `size=307,240`, `resets=1`, `warm=0%`, `hot=0%`, `sat(15)=0%` |\n\n## Suggested Merge Priority\n\n- [ ] P0 — Urgent: Critical security vulnerability, data loss/corruption, or widespread production outage requiring immediate action\n- [x] P1 — High: Significant correctness or stability issue in existing functionality, or a regression blocking users without a practical workaround\n- [ ] P2 — Normal: Routine bug fix, validated performance/compatibility improvement, or new feature for a confirmed use case\n- [ ] P3 — Low: Experimental feature, optional enhancement, refactoring, or cleanup with no urgent user impact\n\n## Module\n\n- [ ] Transfer Engine (`mooncake-transfer-engine`)\n- [ ] Mooncake Store (`mooncake-store`)\n- [ ] Mooncake Conductor (`mooncake-conductor`)\n- [ ] Reshard (`mooncake-reshard`)\n- [ ] Mooncake EP (`mooncake-ep`)\n- [ ] Mooncake PG (`mooncake-pg`)\n- [ ] Integration (`mooncake-integration`)\n- [x] P2P Store (`mooncake-p2p-store`)\n- [ ] Python Wheel (`mooncake-wheel`)\n- [ ] Common (`mooncake-common`)\n- [ ] Mooncake RL (`mooncake-rl`)\n- [ ] CI/CD\n- [ ] Docs\n- [ ] Other\n\n## Type of Change\n\n- [x] Bug fix\n- [ ] New feature\n- [ ] Refactor\n- [ ] Breaking change\n- [x] Documentation update\n- [ ] Performance improvement\n- [ ] Other\n\n## How Has This Been Tested?\n\n**Test commands:**\n```bash\n# Unit test suite (compiled with -std=c++20 -Wall -Wextra -Werror in Release -O2 and ASan/UBSan)\n# mooncake-store/tests/p2p/tinylfu_sketch_test.cpp (14 test cases)\n\n# Formatting & lint checks\n./scripts/code_format.sh --check -b origin/P2P-Mooncake-Store\npre-commit run --files \\\n  mooncake-store-p2p/include/p2p/client/tiered_cache/event_driven_scheduler/frequency_sketch.h \\\n  mooncake-store/tests/p2p/tinylfu_sketch_test.cpp \\\n  mooncake-store/conf/tiered_backend_config_example.md\n```\n\n**Test results:**\n- [x] Unit tests pass: `TinyLFUSketchTest` 14/14 passed under Clang C++20 `-O2 -Wall -Wextra -Werror` and `-fsanitize=address,undefined -fno-sanitize-recover=all` (full Linux GCC CTest suite runs in CI `build-p2p` / `test-wheel-p2p-ubuntu`)\n- [ ] Integration tests pass (if applicable)\n- [x] Manual testing done: Before-vs-after `FrequencySketch(65536)` 700k-key repro (table above) and a 5-thread `-fsanitize=thread` concurrency stress test covering `Increment`, `IncrementAndEstimate`, `Estimate`, `Reset`, `size`, `reset_count`, `MemoryBytes`, and `NonZeroCounterCount` (0 races)\n\n## Checklist\n\n- [x] Every commit I contribute includes my `Signed-off-by` trailer certifying the [DCO](https://github.com/kvcache-ai/Mooncake/blob/main/DCO)\n- [x] I have performed a self-review of my own code\n- [x] I have formatted my code using `./scripts/code_format.sh`\n- [x] I have run pre-commit on the files changed in this PR and all hooks pass\n- [x] I have updated the documentation (if applicable)\n- [x] I have added tests to prove my changes are effective\n- [ ] For changes >500 LOC: I have filed an RFC issue *(N/A — small bug fix; +36 net non-test LOC)*\n\n## AI Assistance Disclosure\n\n- [ ] No AI tools were used\n- [x] AI tools were used (specify below)\n\nAI tools were used to assist with root-cause verification, unit test drafting, and code review. All changes and test results have been thoroughly reviewed and verified by the author.",
+    "author": "guzekai01",
+    "url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+    "labels": [
+     "Store",
+     "size/M"
+    ],
+    "files": [
+     "mooncake-store-p2p/include/p2p/client/tiered_cache/event_driven_scheduler/frequency_sketch.h",
+     "mooncake-store/conf/tiered_backend_config_example.md",
+     "mooncake-store/tests/p2p/tinylfu_sketch_test.cpp"
+    ],
+    "files_truncated": false,
+    "additions": 219,
+    "deletions": 71,
+    "merged_at": "2026-12-09T13:24:37Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix TinyLFU FrequencySketch bit-aliasing and reset bookkeeping to prevent wrong cache eviction decisions.",
+    "impact": 4,
+    "impact_why": "Silent incorrect frequency estimates cause wrong evictions and cache thrashing.",
+    "reach": 3,
+    "reach_why": "Affects Mooncake P2P tiered cache and DataManager, used in inference deployments.",
+    "lesson": 4,
+    "lesson_why": "Power-of-two table sizing with low-bit reuse causes aliasing; common in hash sketches.",
+    "silent_wrong_output": true
+   },
+   "total": 3.7,
+   "related": [],
+   "research": {
+    "headline": "Bit-aliasing in the TinyLFU sketch froze decay and marked all unseen keys hot",
+    "why_it_matters": "At the default sketch_capacity of 65536, 15 of 16 counters per word were unreachable, size stalled near 78.5k so resets never fired, and unseen keys estimated 15 (very hot), corrupting admission and eviction in the P2P tiered cache and DataManager V2.",
+    "lesson": "When packing sub-word counters, derive the word index from bits disjoint from the in-word selector, size the table so pre-reset load matches the decay threshold, and test that every counter slot is actually reachable.",
+    "what_changed": {
+     "text": "FrequencySketch now partitions each 64-bit word disjointly across 4 rows, allocates max(1, capacity) words (512 KiB at default, up from 128 KiB), derives sample_size from table size so capacity 0 still decays, and fixes ResetLocked size accounting with a 64-bit accumulator and underflow guard; adds reset_count() and NonZeroCounterCount() helpers.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "Partition each 64-bit word disjointly across the 4 rows (`nibble = (row << 2) | (h & 3)`, `cell = (h >> 2) % table_.size()`), eliminating both power-of-two bit-aliasing and `capacity = 1` cross-row self-collision."
+    },
+    "who_is_affected": {
+     "text": "Any deployment using the event-driven P2P tiered-cache scheduler or DataManager V2's OrderedBlockIndex with the default sketch_capacity of 65536 or any power-of-two capacity; also any capacity where the undersized capacity/4 table inflated false positives.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "(used by both the event-driven P2P tiered-cache scheduler and DataManager V2's `OrderedBlockIndex`)"
+    },
+    "surfaced": {
+     "text": "The author's 700k-unique-key repro on FrequencySketch(65536) showed size stalling at 78,473 with zero resets and 100% of unseen keys estimated warm, hot and saturated; after the fix size reaches 655,359 with one reset and 0% hot false positives.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "`size=78,473`, `resets=0`, `warm(>=3)=100%`, `hot(>=8)=100%`, `sat(15)=100%`"
+    },
+    "reporting_issue": {
+     "text": "No standalone issue exists; the bug was found by the author and first fixed inside the broader eviction-bug PR #6146, then split into this standalone PR.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "(Split out as a standalone fix from #6146; the follow-up `MultiLRU` eviction changes will be submitted separately.)"
+    },
+    "root_cause": {
+     "text": "The table allocated capacity/4 words and indexed cell = h % table_.size() with nibble = h & 15; for power-of-two sizes both reuse the low 4 bits, so 15 of 16 nibbles per word were unreachable. Additionally ResetLocked subtracted (odd >> 2) after halving, doubling the correction, and capacity 0 produced sample_size 0, disabling decay.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "Whenever `table_.size()` is a power of two (including the default `sketch_capacity = 65536`), `cell` and `nibble` reuse the low 4 bits, leaving 15 of the 16 nibbles in every 64-bit word permanently unreachable."
+    },
+    "fix": {
+     "text": "Indexing uses nibble = (row << 2) | (h & 3) and cell = (h >> 2) % table_.size(); the table allocates max(1, capacity) words (512 KiB at default, up from 128 KiB) with sample_size derived from table_.size() so capacity 0 still ages; ResetLocked now computes (size_ - (odd >> 2)) >> 1 in a 64-bit accumulator.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "Allocate `max(1, capacity)` 64-bit words (`4 * capacity` counters per row; `512 KiB` at default `65536`, matching Caffeine's `1 word / capacity` and `W = 10 * C`), derive default `sample_size_` from `table_.size()` so `capacity == 0` still decays"
+    },
+    "regression_test": {
+     "text": "tinylfu_sketch_test.cpp adds tests for all-16-nibble reachability on power-of-two capacity, capacity 0/1 self-collision and decay, default auto-reset with false-positive bounds (warm < 10%, hot = 0), odd-counter reset bookkeeping, and FixedDecayPolicy::FromCapacity boundaries; 14/14 pass under ASan/UBSan.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "add regression tests for `FixedDecayPolicy::FromCapacity` boundaries, `capacity = 0/1` self-collision & decay, all-16-nibble reachability on power-of-two capacity, default auto-reset + false-positive bounds, and odd-counter reset bookkeeping"
+    },
+    "affected_versions": {
+     "text": "Buggy at commit da1be82 on the P2P-Mooncake-Store branch; every build shipping the old FrequencySketch with default or power-of-two sketch_capacity is affected until this PR merges.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6194",
+     "quote": "128 KiB (`16,384` words, 1/16 nibbles reachable)"
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": {
+     "title": "TinyLFU: A Highly Efficient Cache Admission Policy",
+     "url": "https://arxiv.org/abs/1512.00727",
+     "quote": "TinyLFU: A Highly Efficient Cache Admission Policy",
+     "provenance": "found by us"
+    }
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 3,
+   "pr": {
+    "repo": "ai-dynamo/dynamo",
+    "number": 20116,
+    "title": "fix(vllm-omni): serve realtime Omni turns through vLLM-Omni duplex sessions",
+    "body": "## Failure behavior\n\n## Overview\n\nCommitted Qwen3-Omni realtime turns failed because the worker sent resumable streaming input to a model runner that only accepts turn requests. The worker now serves each utterance through a vLLM-Omni duplex session and forwards its audio, transcript, and response events.\n\n## Key Changes\n\nThe original core change was about 830 lines (+570/−260). The maintenance changes delegate deployment validation and session settings to upstream APIs. A temporary PCM16 encoder guard is kept only for vLLM-Omni 0.34.0, as requested in review.\n\n- `realtime_handler.py` runs committed turns in order, closes each engine session, and keeps a connection slot until teardown completes. A heartbeat does not end an accepted turn; the bridge waits for its response or an explicit refusal or no-response outcome. Text-only turns send `response.output_text.delta`, finish with `response.output_text.done` and a complete assistant text item, and advertise text output. The bundled audio client also reads text deltas. Live update errors carry the client event ID. The connection stores `DuplexSessionConfig` and `RealtimeInputDefaults`. Initial settings use `from_realtime`; later updates follow upstream `apply_realtime_update` rules and are stored only after the engine confirms them. Each new turn gets a copied typed config and the resolved wire audio formats and rates.\n- `realtime_utils.py` builds `RealtimeDuplexOmni`. On vLLM-Omni 0.34.0 it injects a PCM16 encoder to avoid the first-chunk import failure when the runtime image excludes `av`. Other versions use the upstream engine and encoder. vLLM-Omni still owns deployment validation. `utils.py` supplies the bundled `qwen3_omni_duplex_mrv2.yaml` convenience fallback only for Qwen3-Omni's turn-mode default. Explicit profiles are kept, and other models retain upstream defaults. Models whose defaults are already duplex need no profile override.\n- `--endpoint-types realtime` and `DYN_ENDPOINT_TYPES=realtime` select duplex serving. Mixed endpoint selections are rejected. Legacy `--realtime` remains a deprecated alias. The CLI help, reference, and speech guide describe profile selection. The `audioop` warning filter is scoped to the affected Omni test modules.\n\nAn engine session that loses uncommitted audio reports `input_audio_buffer_expired`. The client must clear the buffer and resend the complete utterance. Engine failures end a started response with `error` and failed `response.done`. Rejected or unconfirmed updates leave accepted settings intact. Nonempty tools are rejected because this bridge cannot exchange function calls or results.\n\nLimits: each turn has no history from prior turns. Server VAD, `response.cancel`, and `conversation.item.*` remain ignored. An idle connection retains its slot. Subsequent connection updates use upstream's update restrictions, including fields that cannot change after session creation; Dynamo no longer supplies separate raw-dictionary merge behavior for later turns.\n\n## Unresolved upstream behavior\n\n- vLLM-Omni 0.34.0 can acknowledge a silent commit without an explicit no-response outcome. The same bare acknowledgment can precede accepted generation, so the bridge cannot safely distinguish them. A silent turn can delay later turns until its engine session ends. An upstream explicit outcome is needed.\n- The upstream 0.34.0 encoder lazily imports the OpenAI package, which reaches `av`; the runtime image intentionally removes `av`. This PR now keeps the requested temporary PCM16 encoder workaround for 0.34.0. Remove it when upstream decouples audio encoding from `av`. The workaround encodes at the model rate without changing playback speed. Real-GPU validation remains pending.\n\n## Validation\n\nThe current maintenance commit is `49854bdaa0d423c47db532fb2d256d49c8fbbb03`. `test_realtime_encoder_workaround_is_limited_to_034` checks the first and second PCM16 chunks with `av` unavailable, clipping, and delegation to the upstream engine outside 0.34.0. It is a GPU-free unit test with two cases, expected to take milliseconds; timing is not yet measured. The speech guide now documents the pure-silence stall on 0.34.0, as requested by the maintainer. Remote CI validation for this new commit is pending. The existing engine-failure test now also covers partial text from both `TextDelta` and Qwen `TranscriptDelta`, after an explicit failure and after stream closure. It checks that the text is preserved in the terminal text event and failed response, with matching IDs and an incomplete output item. The unit suite and frontend worker share `FakeDuplexSession`. The collection guard filters the upstream `audioop` import before it decides whether to ignore Omni modules. Text completion tests cover both native `TextDelta` and Qwen `TranscriptDelta` with transcript output disabled. New regressions cover a response starting after the commit heartbeat, late generation failure, explicit no-response outcomes, text-only framing, and live update error IDs. Its focused carry-over test checks typed settings, accepted input rate, output format and output rate on a second turn. Tests also cover rejected updates, late acknowledgements, session expiry, failure teardown, capacity, CLI selection, explicit profile pass-through, and upstream default profiles. The exhaustive alias-spelling matrix was removed because those behaviors now belong to vLLM-Omni. The encoder regression is restored for the temporary 0.34.0 guard.\n\nThe [vLLM amd64 runtime test job](https://github.com/ai-dynamo/dynamo/actions/runs/48183828237/job/147906628678) passed on the previous head `c543f0458fb098044406bcdb9a71b561f0df1cc6`. All seven required checks on that previous head passed in [full CI run 48183828237, attempt 2](https://github.com/ai-dynamo/dynamo/actions/runs/48183828237/attempts/2). The configured realtime tests use fake duplex sessions; the requested real-GPU Qwen3-Omni realtime check remains pending. The earlier green checks on `6b855fc49fe28df08843e4425a085047e2708ce2` do not validate its Omni regressions, because maintainer probes found that its collection guard skipped the Omni suite. The later guard and G.711 assertion repairs are included in the current head. No local tests, builds, or benchmarks were run during this pass.\n\nJulienDarve requested a real-GPU Qwen3-Omni check after switching to plain `DuplexOmni` and typed session settings. That check is still pending. The repository's current PR tests cover the mock realtime bridge and unary Omni GPU serving; they do not run Qwen3-Omni realtime on a real GPU. Earlier GPU results below are historical and do not validate this maintenance commit.\n\n| Historical evidence | Result | Revision and scope |\n|---|---|---|\n| Audio round trip and text-only output with Qwen3-Omni-30B-A3B-Instruct | Passed | `4685c0513e`, documented launcher on two A100 80GB GPUs; 29 audio deltas, and a text-only response with zero audio |\n| Two committed turns on one connection, including a commit during a response | Passed | Earlier duplex implementation on the same two A100s; turns completed in order in separate engine sessions |\n| Stage killed during a response | Passed | `4685c0513e`; client received `error` and failed `response.done` |\n| Focused handler, argument, and frontend bridge tests | Passed | Maintainer validation at `9f9b33c2c3`, Dynamo `1.9.0.dev20261208`, vLLM and vLLM-Omni `0.34.0`, two RTX A6000s; 158 tests |\n| CLI selector repair and all seven required checks | Passed | `67870df59cdf1e44815e8ca279bf444e43f18408`, full CI run 48123480257 |\n| Exact original H100 setup with the pinned nightly runtime image | Not run | The earlier factory run used two A100s and had no container runtime |\n\n## Issues and Ongoing Work\n\nCloses [DYN-5790](https://linear.app/nvidia/issue/DYN-5790). Shared vLLM endpoint selection is implemented by [PR #17520](https://github.com/ai-dynamo/dynamo/pull/17520); this PR applies the selector to Omni, which requires one engine mode per worker.\n\n<details>\n<summary>Pull Request Checklist</summary>\n\n- [x] I used Dynamo's `pr-checklist` skill.\n\n</details>\n",
+    "author": "glamr-agent",
+    "url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+    "labels": [
+     "documentation",
+     "external-contribution",
+     "size/XXL",
+     "backend::vllm",
+     "fix",
+     "multimodal"
+    ],
+    "files": [
+     "components/src/dynamo/vllm/omni/args.py",
+     "components/src/dynamo/vllm/omni/base_handler.py",
+     "components/src/dynamo/vllm/omni/realtime_handler.py",
+     "components/src/dynamo/vllm/omni/realtime_utils.py",
+     "components/src/dynamo/vllm/omni/utils.py",
+     "components/src/dynamo/vllm/tests/conftest.py",
+     "components/src/dynamo/vllm/tests/omni/test_omni_args.py",
+     "components/src/dynamo/vllm/tests/omni/test_omni_realtime_handler.py",
+     "docs/fern/pages/reference/backends/vllm-omni-configuration.mdx",
+     "docs/fern/pages/use-cases/speech/speech-to-speech.md",
+     "examples/backends/vllm/launch/agg_omni_realtime.sh",
+     "examples/backends/vllm/launch/realtime_audio_client.py",
+     "tests/frontend/realtime_omni_mock_worker.py",
+     "tests/frontend/test_realtime_omni_bridge.py",
+     "tests/serve/test_vllm_omni.py",
+     "tests/utils/realtime_omni.py"
+    ],
+    "files_truncated": false,
+    "additions": 2486,
+    "deletions": 877,
+    "merged_at": "2026-12-09T01:25:45Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fixed vLLM-Omni realtime turns failing by serving each utterance through a duplex session.",
+    "impact": 4,
+    "impact_why": "Fixes broken realtime Omni serving (no responses), affecting multimodal users; not a common single-model fix but clear functional break.",
+    "reach": 2,
+    "reach_why": "Touches vLLM-Omni realtime backend, niche multimodal realtime usage; not broad inference paths.",
+    "lesson": 3,
+    "lesson_why": "Illustrates session vs turn mismatch and upstream workaround for missing av; transferable to duplex protocol integrations.",
+    "silent_wrong_output": false
+   },
+   "total": 3.1,
+   "related": [],
+   "research": {
+    "headline": "Qwen3-Omni realtime turns failed on turn-only runner; now served via duplex sessions",
+    "why_it_matters": "Every committed turn on the Qwen3-Omni realtime endpoint failed on the 1.8.0 nightly vllm-runtime image; anyone serving Omni realtime with vLLM-Omni was affected.",
+    "lesson": "Match the engine's request contract: resumable streaming input only works with a runner that accepts it; for committed realtime turns use duplex sessions, and validate against a real engine since mocks miss contract changes.",
+    "what_changed": {
+     "text": "The worker now runs each committed utterance through a vLLM-Omni duplex session (DuplexOmni.open_session) instead of resumable streaming input, forwarding audio, transcript, and response events. It also adds typed session settings, session slot accounting, and a PCM16 encoder workaround for vLLM-Omni 0.34.0.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "The worker now serves each utterance through a vLLM-Omni duplex session and forwards its audio, transcript, and response events."
+    },
+    "who_is_affected": {
+     "text": "Users serving Qwen3-Omni through the Dynamo realtime endpoint with vLLM-Omni, selected via `--endpoint-types realtime` or `DYN_ENDPOINT_TYPES=realtime` (legacy `--realtime` alias). Mixed chat+realtime selections are rejected at startup.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "`--endpoint-types realtime` and `DYN_ENDPOINT_TYPES=realtime` select duplex serving. Mixed endpoint selections are rejected. Legacy `--realtime` remains a deprecated alias."
+    },
+    "surfaced": {
+     "text": "On the 1.8.0 nightly vllm-runtime image, every committed turn on the Qwen3-Omni realtime endpoint failed, because the worker sent resumable streaming input to a model runner that only accepts turn requests.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "Committed Qwen3-Omni realtime turns failed because the worker sent resumable streaming input to a model runner that only accepts turn requests."
+    },
+    "reporting_issue": {
+     "text": "Tracked as Linear issue DYN-5790, which this PR closes.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "Closes [DYN-5790](https://linear.app/nvidia/issue/DYN-5790)"
+    },
+    "root_cause": {
+     "text": "The realtime handler drove the vLLM-Omni engine with one resumable streaming-input request per turn, but the model runner only accepts turn requests; selecting the duplex profile alone does not help without using duplex sessions.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "Committed Qwen3-Omni realtime turns failed because the worker sent resumable streaming input to a model runner that only accepts turn requests."
+    },
+    "fix": {
+     "text": "realtime_handler.py now opens a DuplexOmni session per utterance, commits buffered audio, and translates typed session events into OpenAI Realtime server events; realtime_utils.py builds RealtimeDuplexOmni and resolves the duplex deploy profile (qwen3_omni_duplex_mrv2.yaml for Qwen3-Omni).",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "The worker now serves each utterance through a vLLM-Omni duplex session and forwards its audio, transcript, and response events."
+    },
+    "regression_test": {
+     "text": "GPU-free unit tests with FakeDuplexSession cover engine failure with partial text, silent-commit handling, text-only framing, live-update error IDs, and a PCM16 encoder guard test for vLLM-Omni 0.34.0. The real-GPU Qwen3-Omni realtime check is still pending on the final commit.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "The existing engine-failure test now also covers partial text from both `TextDelta` and Qwen `TranscriptDelta`, after an explicit failure and after stream closure."
+    },
+    "affected_versions": {
+     "text": "The failure hit the 1.8.0 nightly vllm-runtime image with vLLM-Omni; the fix targets vLLM-Omni 0.34.0, where a temporary PCM16 encoder guard is kept because the runtime image excludes `av`. On 0.34.0 a silent commit can still stall the connection.",
+     "source_url": "https://github.com/ai-dynamo/dynamo/pull/20116",
+     "quote": "On vLLM-Omni 0.34.0 it injects a PCM16 encoder to avoid the first-chunk import failure when the runtime image excludes `av`."
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 4,
+   "pr": {
+    "repo": "kvcache-ai/Mooncake",
+    "number": 5460,
+    "title": "[Store] Allow concurrent reads on cached DFS shards",
+    "body": "## Description\n\nConcurrent filesystem DFS callers currently serialize positional reads to the same cached shard. This prevents additional caller threads from issuing useful I/O even though POSIX `preadv` supports independent offsets.\n\nAllow adapters to opt into concurrent `ReadAt` on cached shard fds. POSIX opts in; other adapters retain their existing default. Reads share the shard lock, while writes, lazy opening, and close/reopen remain exclusive. An admission mutex stops new readers once a writer or reopen owns admission, allowing existing readers to drain. A failed reader releases its shared lock before acquiring exclusive ownership for the existing one-time reopen/retry.\n\nThis is a focused increment for #5458. It complements #5283's intra-batch parallel reads, whose current design keeps same-shard I/O serialized. It adds no worker pool or scheduler. Native batching, bucket I/O, metadata, storage formats, and configuration parameters/defaults are unchanged.\n\nContribution: [Cruz Zhao](https://github.com/zxpdemonio) — implementation, regression tests, and upstream validation. This is a new implementation against upstream, rather than an import of another contributor's code.\n\n## Suggested Merge Priority\n\n<!-- Select one. Maintainers assign the final priority label (priority:P0–priority:P3). -->\n<!-- Default to P2 unless there is a clear reason for higher priority.\n     For P0/P1, explain the impact, affected users, and urgency in the Description.\n     Priority reflects user impact and urgency, not the author's preferred timeline. -->\n\n- [ ] P0 — Urgent: Critical security vulnerability, data loss/corruption, or widespread production outage requiring immediate action\n- [ ] P1 — High: Significant correctness or stability issue in existing functionality, or a regression blocking users without a practical workaround\n- [x] P2 — Normal: Routine bug fix, validated performance/compatibility improvement, or new feature for a confirmed use case\n- [ ] P3 — Low: Experimental feature, optional enhancement, refactoring, or cleanup with no urgent user impact\n\n## Module\n\n- [ ] Transfer Engine (`mooncake-transfer-engine`)\n- [x] Mooncake Store (`mooncake-store`)\n- [ ] Mooncake Conductor (`mooncake-conductor`)\n- [ ] Reshard (`mooncake-reshard`)\n- [ ] Mooncake EP (`mooncake-ep`)\n- [ ] Mooncake PG (`mooncake-pg`)\n- [ ] Integration (`mooncake-integration`)\n- [ ] P2P Store (`mooncake-p2p-store`)\n- [ ] Python Wheel (`mooncake-wheel`)\n- [ ] Common (`mooncake-common`)\n- [ ] Mooncake RL (`mooncake-rl`)\n- [ ] CI/CD\n- [ ] Docs\n- [ ] Other\n\n## Type of Change\n\n- [ ] Bug fix\n- [ ] New feature\n- [ ] Refactor\n- [ ] Breaking change\n- [ ] Documentation update\n- [x] Performance improvement\n- [ ] Other\n\n## How Has This Been Tested?\n\nTest environment: Linux x86_64, GCC 12.4.0, Release build with `BUILD_UNIT_TESTS=ON` and `USE_TENT=OFF`; POSIX on ext4 backed by a virtual block device. The benchmark pins both versions to the same 16 logical CPUs.\n\n**Test commands:**\n```bash\ncmake --build build --target dfs_posix_test dfs_immutable_bucket_backend_test distributed_storage_config_test -j8\nctest --test-dir build -R '^(dfs_posix_test|dfs_immutable_bucket_backend_test|distributed_storage_config_test)$' --output-on-failure\n./scripts/code_format.sh --changed-lines --check --base upstream/main\n```\n\n**Test results:**\n- [x] Unit tests pass\n- [ ] Integration tests pass (if applicable)\n- [x] Manual testing done (describe below)\n\nAll three CTest targets pass. New tests cover adapter opt-out, overlapping reads on one cached fd, writer exclusion, and waiting for other readers before close/reopen. Before the implementation, the new overlap and reopen regressions fail; existing writer exclusion passes.\n\nFocused ThreadSanitizer run: the test plus the changed backend and POSIX adapter translation units were instrumented; five concurrency/reopen cases passed ten repetitions with no reported races. Remaining linked dependencies were not fully instrumented.\n\nMatched POSIX microbenchmark (standalone manual testing): 44 runs, baseline/candidate/candidate/baseline order, fixed 16-CPU affinity, payload verification, one or four 64 MiB shards. Each call contains one object; mixed cases use seven read threads and one write thread. Medians below use eight caller threads and one shard unless stated otherwise. MiB/s includes payload validation.\n\n| Workload | Baseline MiB/s | This PR MiB/s | Ratio |\n| --- | ---: | ---: | ---: |\n| Buffered 4 KiB reads, one caller | 5,569 | 5,361 | 0.96x |\n| Buffered 4 KiB reads | 3,106 | 5,767 | 1.86x |\n| Buffered 1 MiB reads | 7,375 | 33,653 | 4.56x |\n| Direct 4 KiB reads | 7.2 | 57.0 | 7.88x |\n| Direct 1 MiB reads | 180.7 | 179.6 | 0.99x |\n| Buffered 1 MiB mixed reads/writes | 7,301 | 24,035 | 3.29x |\n\nSame-shard peak active reads increase from one to eight. All writes complete while readers remain active in every mixed-load candidate run. The single-caller small-read control shows some synchronization overhead, and large direct reads show no measured throughput gain. Buffered tests use a warm page cache; direct tests use a temporary aligned `O_DIRECT` test adapter. These measurements exercise actual local POSIX backend I/O, not shared-filesystem, KVCS, or end-to-end inference qualification, and add no production direct-I/O mode.\n\nShared-filesystem, Master/Client, HiCache, and KVCS end-to-end tests were not run for this change. The benchmark measures local POSIX backend behavior.\n\nChanged-file pre-commit and the project changed-lines format check pass. The related documentation update is the backend I/O/concurrency entry in #5458; this change adds no user-facing option or format requiring a deployment-guide update.\n\n## Checklist\n\n- [x] Every commit I contribute includes my `Signed-off-by` trailer certifying the [DCO](https://github.com/kvcache-ai/Mooncake/blob/main/DCO)\n- [ ] I have performed a self-review of my own code\n- [x] I have formatted my code using `./scripts/code_format.sh`\n- [x] I have run pre-commit on the files changed in this PR and all hooks pass\n- [x] I have updated the documentation (if applicable)\n- [x] I have added tests to prove my changes are effective\n- [x] For changes >500 LOC: I have filed an RFC issue\n\n## AI Assistance Disclosure\n\n<!-- If AI tools were used, please disclose. This helps reviewers focus attention. -->\n\n- [ ] No AI tools were used\n- [x] AI tools were used (specify below)\n\n<!-- If AI tools were used, briefly describe which tool and what it helped with.\n     The human submitter is responsible for understanding and defending all changes. -->\n\nCodex assisted with scope analysis, implementation, tests, measurements, and PR preparation. A separate model reviewed the complete change and prompted the admission-gate fix. The human submitter remains responsible for understanding and defending the change.\n",
+    "author": "zxpdemonio",
+    "url": "https://github.com/kvcache-ai/Mooncake/pull/5460",
+    "labels": [
+     "run-ci",
+     "Store",
+     "size/M"
+    ],
+    "files": [
+     "mooncake-store/include/storage/distributed/distributed_storage_backend.h",
+     "mooncake-store/include/storage/distributed/fs_adapter.h",
+     "mooncake-store/include/storage/distributed/posix_fs_adapter.h",
+     "mooncake-store/src/storage/distributed/distributed_storage_backend.cpp",
+     "mooncake-store/tests/dfs_posix_test.cpp"
+    ],
+    "files_truncated": false,
+    "additions": 251,
+    "deletions": 21,
+    "merged_at": "2026-12-09T08:48:09Z"
+   },
+   "score": {
+    "kind": "performance",
+    "one_liner": "Allow concurrent reads on cached POSIX DFS shards, yielding up to 7.9x faster direct reads.",
+    "impact": 3,
+    "impact_why": "Significant speedups (up to 7.9x) for common read patterns, though purely performance, not correctness.",
+    "reach": 3,
+    "reach_why": "Affects Mooncake Store's POSIX backend used in many local DFS deployments; other adapters unchanged.",
+    "lesson": 3,
+    "lesson_why": "Shared read lock with exclusive write and admission mutex is a transferable concurrency pattern.",
+    "silent_wrong_output": false
+   },
+   "total": 3.0,
+   "related": [],
+   "research": {
+    "headline": "Cached POSIX DFS shard reads now run concurrently instead of serializing on one mutex",
+    "why_it_matters": "Concurrent DFS readers whose objects land on the same cached shard were stuck behind a single exclusive lock, so #5283's read workers added nothing for same-shard batches. Only the POSIX DFS adapter is affected.",
+    "lesson": "A per-fd mutex is only needed for fd changes. Hold it shared for positional reads when the adapter supports them, keep writes and reopen exclusive, and gate admission so a waiting writer is not starved.",
+    "what_changed": {
+     "text": "`ShardFile::mutex` became a `std::shared_mutex`, and a new `admission_mutex` is taken ahead of it and released once the lock is held. `ExecuteSingleIo` takes the shared lock for reads when `SupportsConcurrentReadAt()` is true; a failed reader drops the shared lock before taking the exclusive lock for reopen. A reader that needs to reopen takes admission again so it never closes an fd that another reader is using. Three tests were added to `dfs_posix_test.cpp`: overlapping reads on one fd, a writer waiting for an active read, and reopen waiting for other readers.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5460",
+     "quote": "Reads share the shard lock, while writes, lazy opening, and close/reopen remain exclusive. An admission mutex stops new readers once a writer or reopen owns admission, allowing existing readers to drain."
+    },
+    "who_is_affected": {
+     "text": "Only `PosixFsAdapter` overrides `SupportsConcurrentReadAt()` to return true. Every other DFS adapter keeps serialized shard reads, and batch-capable adapters such as 3FS are unaffected. No API, configuration or storage-format change.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5460#discussion",
+     "quote": "Adapters opt in through `SupportsConcurrentReadAt`; POSIX is the only one that does, so every other adapter keeps serialized reads by default."
+    },
+    "surfaced": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "reporting_issue": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "root_cause": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "fix": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "regression_test": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": "The per-shard lock existed only to make reopen-on-failure safe (#4512), yet `preadv` takes no file-offset lock. Readers therefore hold the shard lock shared. Writers, lazy open and close/reopen hold it exclusive. The admission mutex is taken first and released once the shard lock is held, so a waiting writer blocks new readers while the current ones drain.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5460",
+     "quote": "A failed reader releases its shared lock before acquiring exclusive ownership for the existing one-time reopen/retry."
+    },
+    "benchmarks": {
+     "text": "Matched POSIX microbenchmark, 44 runs, 16 pinned CPUs, eight caller threads, one 64 MiB shard, ext4, warm page cache. Buffered 4 KiB reads: 3,106 to 5,767 MiB/s (1.86x). Buffered 1 MiB reads: 7,375 to 33,653 MiB/s (4.56x). Buffered 1 MiB with seven readers and one writer: 7,301 to 24,035 MiB/s (3.29x). Direct 4 KiB: 7.2 to 57.0 MiB/s (7.88x). This is local backend I/O only; shared-filesystem, KVCS and end-to-end inference were not measured.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5460",
+     "quote": "Same-shard peak active reads increase from one to eight. All writes complete while readers remain active in every mixed-load candidate run."
+    },
+    "tradeoffs": {
+     "text": "The single-caller buffered 4 KiB control dropped from 5,569 to 5,361 MiB/s (0.96x) from lock overhead. Direct 1 MiB reads were flat (180.7 vs 179.6 MiB/s), since the device, not the lock, limits them. ThreadSanitizer covered only the test and changed translation units, with linked dependencies not fully instrumented. CI showed two timing-sensitive failures in unrelated tests, which the author attributes to pre-existing flakiness on loaded runners.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5460",
+     "quote": "The single-caller small-read control shows some synchronization overhead, and large direct reads show no measured throughput gain."
+    },
+    "how_to_enable": {
+     "text": "Nothing to set: it applies automatically when the DFS backend uses the `posix` adapter. There is no environment variable or flag to turn it off, so an adapter with shared per-read state must override `SupportsConcurrentReadAt()` to stay at the false default.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5460",
+     "quote": "this change adds no user-facing option or format requiring a deployment-guide update."
+    },
+    "paper": null
+   },
+   "confidence": "medium",
+   "reverted_by": null
+  },
+  {
+   "rank": 5,
+   "pr": {
+    "repo": "kvcache-ai/Mooncake",
+    "number": 5723,
+    "title": "[TE][Store] Keep RDMA notifications off for the Store's engine",
+    "body": "## Description\n\nA Store client on ordinary `rdma` sets up the Transfer Engine's RDMA notification channel on every endpoint, although the Store never sends or reads notifications. Each endpoint registers 32 MiB of host memory for the channel, connections take longer to set up, and every client runs the notification polling thread.\n\nThis PR adds `TransferEngine::setRdmaNotifyEnabled(bool)`. It overrides `MC_RDMA_NOTIFY_ENABLED` for the `rdma` and `rdma_twosided` transports of one engine and is called before `init()`. The Store calls it with `false` for every engine it creates, whatever the variable is set to, so `MC_RDMA_NOTIFY_ENABLED=1` set for another engine in the process does not bring the 32 MiB per endpoint back on the Store's. Other engines in the process keep following the variable: the process-wide `rdma_notify_enabled` is not written.\n\nOn `rdma_twosided` the switch also decides whether the control channel exists: with it off, the transport does not start the control worker and refuses the control-channel handshake. Only notifications use that channel today, so the Store's engine does not need it.\n\nAn engine passed to `Client::Create` is not affected, since the Store does not set it up. A caller that needs notifications passes its own engine or uses a separate one.\n\nOnly the classic engine changes. TENT's RDMA transport has no switch for its notification channel.\n\nA client with this change works with peers that still have the channel on, as a client running with `MC_RDMA_NOTIFY_ENABLED=0` does today. Each side sets up only what its own setting says.\n\nFixes #5721\n\n## Suggested Merge Priority\n\n- [ ] P0 — Urgent: Critical security vulnerability, data loss/corruption, or widespread production outage requiring immediate action\n- [ ] P1 — High: Significant correctness or stability issue in existing functionality, or a regression blocking users without a practical workaround\n- [x] P2 — Normal: Routine bug fix, validated performance/compatibility improvement, or new feature for a confirmed use case\n- [ ] P3 — Low: Experimental feature, optional enhancement, refactoring, or cleanup with no urgent user impact\n\n## Module\n\n- [x] Transfer Engine (`mooncake-transfer-engine`)\n- [x] Mooncake Store (`mooncake-store`)\n- [ ] Mooncake Conductor (`mooncake-conductor`)\n- [ ] Reshard (`mooncake-reshard`)\n- [ ] Mooncake EP (`mooncake-ep`)\n- [ ] Mooncake PG (`mooncake-pg`)\n- [ ] Integration (`mooncake-integration`)\n- [ ] P2P Store (`mooncake-p2p-store`)\n- [ ] Python Wheel (`mooncake-wheel`)\n- [ ] Common (`mooncake-common`)\n- [ ] Mooncake RL (`mooncake-rl`)\n- [ ] CI/CD\n- [x] Docs\n- [ ] Other\n\n## Type of Change\n\n- [ ] Bug fix\n- [ ] New feature\n- [ ] Refactor\n- [ ] Breaking change\n- [ ] Documentation update\n- [x] Performance improvement\n- [ ] Other\n\n## How Has This Been Tested?\n\n**Test commands:**\n```bash\ncmake -S . -B build -G Ninja -DBUILD_UNIT_TESTS=ON\nninja -C build store client_local_hot_cache_test client_rdma_notify_test rdma_native_notify_test rdma_notify_test\n./build/mooncake-store/tests/client_local_hot_cache_test\n./build/mooncake-store/tests/client_rdma_notify_test\n./build/mooncake-transfer-engine/tests/rdma_native_notify_test\n./build/mooncake-transfer-engine/tests/rdma_notify_test\n```\n\n**Test results:**\n- [x] Unit tests pass\n- [ ] Integration tests pass (if applicable)\n- [x] Manual testing done (describe below)\n\nThe new cases need an RDMA device and are skipped without one.\n\n`rdma_native_notify_test` has two:\n\n- An engine with the switch off has no native channel and sends its notifications over TCP. A second engine that is set up between the call and `init()` keeps its native channel and still delivers with the TCP fallback disabled. A call after `init()` changes nothing.\n- With `rdma_twosided`, an engine with the switch off refuses the control channel and sends its own notifications over TCP.\n\n`client_rdma_notify_test` is new. It runs with `MC_RDMA_NOTIFY_ENABLED=1` and the TCP fallback off, so a notification reaches an engine only through its RDMA channel. Sent to the engine of a Store client, it returns `ERR_NOT_IMPLEMENTED`, both for a client given device names and for one whose `rdma` transport comes from auto-discovery. Both cases fail if the Store skips the call when the variable is set. Sent to an engine that was passed to `Client::Create`, it is delivered.\n\nOver Soft-RoCE, `client_rdma_notify_test` passes 3 of 3, `rdma_native_notify_test` 20 of 20 and `rdma_notify_test` 6 of 7. `RdmaNotifyTest.NotifyAfterPeerGoneIsBounded` fails in the same way without this change. `client_local_hot_cache_test`, which sets up Store clients over `tcp`, passes.\n\nManual, over Soft-RoCE, with main at d49cef41 and this PR built with the same configuration. Six processes each hold one 1 MiB object on their own segment, and a seventh reads one object from each, so each read opens one new endpoint:\n\n| | main | this PR |\n| --- | --- | --- |\n| resident memory per new endpoint | +33.1 MiB | +0.8 MiB |\n| pinned memory per new endpoint (`VmPin`) | +32.0 MiB | 0 |\n| first get from a new peer | 11 to 25 ms | 4 to 11 ms |\n\nThe process at the other end of each connection changes by the same amounts. Every get returned the full 1 MiB with the bytes its owner stored. With the change an idle client no longer runs the notification polling thread: its busiest thread wakes 10 times a second, against 12025 on main.\n\nThe docs build (`make html` in `docs/`, without the `torch` dependency) succeeds with no warnings, and the new `setRdmaNotifyEnabled` section and its row in the TENT table render.\n\n## Checklist\n\n- [x] Every commit I contribute includes my `Signed-off-by` trailer certifying the [DCO](https://github.com/kvcache-ai/Mooncake/blob/main/DCO)\n- [x] I have performed a self-review of my own code\n- [x] I have formatted my code using `./scripts/code_format.sh`\n- [x] I have run pre-commit on the files changed in this PR and all hooks pass\n- [x] I have updated the documentation (if applicable)\n- [x] I have added tests to prove my changes are effective\n- [ ] For changes >500 LOC: I have filed an RFC issue\n\n## AI Assistance Disclosure\n\n- [x] No AI tools were used\n- [ ] AI tools were used (specify below)\n\n\n\n",
+    "author": "ZeXi0308",
+    "url": "https://github.com/kvcache-ai/Mooncake/pull/5723",
+    "labels": [
+     "documentation",
+     "run-ci",
+     "Store",
+     "Transfer Engine",
+     "size/M"
+    ],
+    "files": [
+     "docs/source/api-reference/cpp/tent.md",
+     "docs/source/api-reference/cpp/transfer-engine.md",
+     "mooncake-store/src/client_service.cpp",
+     "mooncake-store/tests/CMakeLists.txt",
+     "mooncake-store/tests/client_rdma_notify_test.cpp",
+     "mooncake-transfer-engine/include/multi_transport.h",
+     "mooncake-transfer-engine/include/transfer_engine.h",
+     "mooncake-transfer-engine/include/transfer_engine_impl.h",
+     "mooncake-transfer-engine/include/transport/rdma_transport/rdma_transport.h",
+     "mooncake-transfer-engine/src/multi_transport.cpp",
+     "mooncake-transfer-engine/src/transfer_engine.cpp",
+     "mooncake-transfer-engine/src/transfer_engine_impl.cpp",
+     "mooncake-transfer-engine/src/transport/rdma_transport/rdma_context.cpp",
+     "mooncake-transfer-engine/src/transport/rdma_transport/rdma_transport.cpp",
+     "mooncake-transfer-engine/src/transport/rdma_twosided/ctrl_plane.cpp",
+     "mooncake-transfer-engine/src/transport/rdma_twosided/rdma_twosided_transport.cpp",
+     "mooncake-transfer-engine/tests/rdma_native_notify_test.cpp"
+    ],
+    "files_truncated": false,
+    "additions": 316,
+    "deletions": 6,
+    "merged_at": "2026-12-09T07:07:52Z"
+   },
+   "score": {
+    "kind": "performance",
+    "one_liner": "Adds setRdmaNotifyEnabled to disable RDMA notification channels for Store engines, saving 32 MiB per endpoint and reducing setup latency.",
+    "impact": 3,
+    "impact_why": "Significant memory and latency savings for Store clients, though no correctness change.",
+    "reach": 4,
+    "reach_why": "Mooncake Store is a core component for inference caching, widely deployed.",
+    "lesson": 2,
+    "lesson_why": "Good practice: avoid allocating resource channels for unused features; transferable but not novel.",
+    "silent_wrong_output": false
+   },
+   "total": 3.0,
+   "related": [],
+   "research": {
+    "headline": "Store clients no longer pin 32 MiB per RDMA endpoint for unused notifications.",
+    "why_it_matters": "Since 0.3.14, Store clients on ordinary rdma paid 32 MiB pinned memory per endpoint, 11-25 ms first gets, and a polling thread waking 12025 times a second, for notifications they never send or read. Total memory grows with cluster size.",
+    "lesson": "Make costly optional transport features per-engine switches set before init(), not process-wide flags, so a component that never uses a feature does not pay for it when another engine in the process enables it.",
+    "what_changed": {
+     "text": "Adds TransferEngine::setRdmaNotifyEnabled(bool), a per-engine override of MC_RDMA_NOTIFY_ENABLED for the rdma and rdma_twosided transports. Client::InitTransferEngine calls it with false for every engine the Store creates; the process-wide config is not written.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723",
+     "quote": "The Store calls it with `false` for every engine it creates, whatever the variable is set to"
+    },
+    "who_is_affected": {
+     "text": "Store clients whose engine the Store creates on classic rdma or rdma_twosided. Engines passed to Client::Create and other engines in the process keep following MC_RDMA_NOTIFY_ENABLED. TENT engines are unaffected; the call is ignored there.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723",
+     "quote": "An engine passed to `Client::Create` is not affected, since the Store does not set it up."
+    },
+    "surfaced": {
+     "text": "Issue #5721 reported that a Store client on the 0.3.14 wheel pins 32 MiB of host memory per RDMA endpoint and runs a polling thread, for a notification channel introduced by PR #4214 that nothing under mooncake-store/ uses.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/issues/5721",
+     "quote": "Since #4214 (first released in 0.3.14), the classic `rdma` transport gives every endpoint a notification channel."
+    },
+    "reporting_issue": {
+     "text": "Filed as a performance issue on the Store; the reporter traced the cost to the two 16 MiB buffers allocated and registered when an endpoint is created.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/issues/5721",
+     "quote": "The two 16 MiB buffers are allocated and registered when the endpoint is created, before any notification is sent:"
+    },
+    "root_cause": {
+     "text": "The native notification channel added by PR #4214 is on by default on ordinary rdma and registers its buffers for every endpoint, whether or not the engine ever sends or reads notifications.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/issues/5721",
+     "quote": "But a Store client with protocol `rdma` has them enabled by default, so it pays for the channel on every endpoint."
+    },
+    "fix": {
+     "text": "The notification decision reads the per-engine override when set and MC_RDMA_NOTIFY_ENABLED otherwise, in RdmaContext::construct, the two-sided control channel setup and sendNotifyByName.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723/files",
+     "quote": "return notify_enabled_.value_or(globalConfig().rdma_notify_enabled);"
+    },
+    "regression_test": {
+     "text": "New client_rdma_notify_test runs with MC_RDMA_NOTIFY_ENABLED=1 and TCP fallback off: a notification sent to a Store client's engine returns ERR_NOT_IMPLEMENTED, while one sent to an engine passed to Client::Create is delivered. Two cases were added to rdma_native_notify_test.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723",
+     "quote": "Sent to the engine of a Store client, it returns `ERR_NOT_IMPLEMENTED`, both for a client given device names and for one whose `rdma` transport comes from auto-discovery."
+    },
+    "affected_versions": {
+     "text": "The cost applies from 0.3.14, where PR #4214 introduced the per-endpoint channel, up to main before this PR.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/issues/5721",
+     "quote": "Since #4214 (first released in 0.3.14), the classic `rdma` transport gives every endpoint a notification channel."
+    },
+    "idea": {
+     "text": "A Store client on ordinary rdma sets up the Transfer Engine's RDMA notification channel on every endpoint, although the Store never sends or reads notifications. A per-engine switch turns it off before init() for that engine only.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723",
+     "quote": "It overrides `MC_RDMA_NOTIFY_ENABLED` for the `rdma` and `rdma_twosided` transports of one engine and is called before `init()`."
+    },
+    "benchmarks": {
+     "text": "Over Soft-RoCE, six holders of one 1 MiB object and one reader opening a new endpoint per read: resident memory per new endpoint +33.1 MiB to +0.8 MiB, pinned 32.0 MiB to 0, first get from a new peer 11-25 ms to 4-11 ms. An idle client's busiest thread fell from 12025 to 10 wakeups a second.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723",
+     "quote": "resident memory per new endpoint | +33.1 MiB | +0.8 MiB"
+    },
+    "tradeoffs": {
+     "text": "On rdma_twosided the switch also removes the control channel: no control worker starts and the handshake is refused. That is fine while only notifications use the channel, but credit or session frames will need their own gate. TENT has no switch.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723",
+     "quote": "Only the classic engine changes. TENT's RDMA transport has no switch for its notification channel."
+    },
+    "how_to_enable": {
+     "text": "Automatic for every engine the Store creates. Other engines in the process need a call to setRdmaNotifyEnabled(false) before init(); MC_RDMA_NOTIFY_ENABLED=1 set for another engine does not re-enable it on the Store's engine.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/5723/files",
+     "quote": "Call it before `init()`; a later call logs an error and changes nothing."
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  }
+ ],
+ "others": [
+  {
+   "pr_key": "ai-dynamo-dynamo-20378",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20378,
+   "title": "fix(kv-router): reserve worker query capacity for gap recovery",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20378",
+   "one_liner": "Separate semaphore permits for gap and snapshot recovery prevent queueing and stale KV requests in large fleets.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20290",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20290,
+   "title": "fix(vllm): keep realtime text responses from stalling after held prefill",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20290",
+   "one_liner": "Fix vLLM realtime stalls by defaulting skip_special_tokens to model config for held prefill.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20056",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20056,
+   "title": "feat(multimodal): image-aware KV routing for Generate content_parts",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20056",
+   "one_liner": "Adds image-aware KV routing for vLLM Generate requests to preserve cache prefix affinity on repeated multimodal prompts.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-18886",
+   "repo": "ai-dynamo/dynamo",
+   "number": 18886,
+   "title": "fix(scheduler): release a soft affinity target whose rank is full",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/18886",
+   "one_liner": "Soft affinity requests are no longer forced onto a full target rank when other ranks are available.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6131",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6131,
+   "title": "[EP] Support torch.xpu graph capture in the XPU ElasticBuffer",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6131",
+   "one_liner": "Fix XPU ElasticBuffer hang when eager launches follow graph-captured launches.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20414",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20414,
+   "title": "fix(frontend): [cherry-pick 1.8.0] encode speculative prefill warmups like the foreground prompt (#20408)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20414",
+   "one_liner": "Backports fix to encode speculative prefill warmups consistently with foreground prompt on release/1.8.0.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20408",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20408,
+   "title": "fix(frontend): encode speculative prefill warmups like the foreground prompt",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20408",
+   "one_liner": "Fix speculative prefill warmup to encode prompt segments like the foreground request, preventing token ID mismatches.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20391",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20391,
+   "title": "fix(vllm-omni): [cherry-pick 1.8.0] serve realtime Omni turns through vLLM-Omni duplex sessions (#20116)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20391",
+   "one_liner": "Backports DuplexOmni session migration fixing realtime Qwen3-Omni turn failures on Dynamo 1.8.0.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "lmcache-lmcache-7228",
+   "repo": "LMCache/LMCache",
+   "number": 7228,
+   "title": "[Fix][RawBlock] Treat a size-mismatched load destination as a miss",
+   "url": "https://github.com/LMCache/LMCache/pull/7228",
+   "one_liner": "RawBlock load now treats oversized destinations as a miss, preventing stale data after dtype changes.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "lmcache-lmcache-7218",
+   "repo": "LMCache/LMCache",
+   "number": 7218,
+   "title": "[MP] Pass registered TokenHasher at session-creating call sites",
+   "url": "https://github.com/LMCache/LMCache/pull/7218",
+   "one_liner": "Fixes session creation ignoring registered TokenHasher for multi-chunk-size cache configs.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "lmcache-lmcache-7071",
+   "repo": "LMCache/LMCache",
+   "number": 7071,
+   "title": "[Bugfix][CLI] Send the LMCache API key to authenticated servers",
+   "url": "https://github.com/LMCache/LMCache/pull/7071",
+   "one_liner": "Fixed LMCache CLI commands to send API key to authenticated servers, resolving 401 errors.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "lmcache-lmcache-6086",
+   "repo": "LMCache/LMCache",
+   "number": 6086,
+   "title": "[Bugfix][MP] Key prompt_embeds requests by their embeddings",
+   "url": "https://github.com/LMCache/LMCache/pull/6086",
+   "one_liner": "Fix LMCache keying for prompt_embeds requests so embeddings don't collide and load wrong KV cache.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6188",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6188,
+   "title": "fix(extent-store): discard a record whose payload checksum fails recovery",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6188",
+   "one_liner": "Extent-store recovery now discards corrupt payload checksums and continues, preserving earlier records.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6002",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6002,
+   "title": "[Store] Batch extent-store delete writes and journal commits",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6002",
+   "one_liner": "Batched delete journal commits and tombstone writes reduce syncs and flush overhead in Mooncake store.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20450",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20450,
+   "title": "fix(vllm): [cherry-pick 1.8.0] keep realtime text responses from stalling after held prefill (#20290)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20450",
+   "one_liner": "Cherry-pick fix to prevent vLLM realtime responses from stalling after held prefill.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20409",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20409,
+   "title": "fix(vllm): [cherry-pick 1.8.0] report vLLM's repetition finish reason as stop (#19840)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20409",
+   "one_liner": "Map vLLM's repetition finish reason to stop to prevent HTTP 500 errors.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6099",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6099,
+   "title": "[Reshard] Optimize bounded GPU weight transfers and reuse compact binding metadata",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6099",
+   "one_liner": "Optimizes bounded GPU weight resharding with reusable plans and batched metadata operations, speeding subsequent updates ~3x.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19455",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19455,
+   "title": "fix(vllm): use native sampling parameter conversion in multimodal requests",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19455",
+   "one_liner": "Fix vLLM multimodal sampling parameter conversion to use native schema and handle legacy JSON.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20092",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20092,
+   "title": "fix(sglang): refuse a language-only engine at sidecar startup",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20092",
+   "one_liner": "Adds a startup guard that refuses SGLang language-only engines, preventing silent encoder skips.",
+   "total": 1.8
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6158",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6158,
+   "title": "[Store] Default KVCS max_key_size to 1024",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6158",
+   "one_liner": "Fix KVCS driver default max_key_size to 1024 so long provider keys are accepted.",
+   "total": 1.8
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20369",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20369,
+   "title": "perf(router): compact affinity keys and double the default capacity",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20369",
+   "one_liner": "Router session affinity now stores 64-bit hashes instead of full session IDs, doubling default capacity.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20059",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20059,
+   "title": "fix(sglang): forward media_io_kwargs video sampling to SGLang 1.0.0+",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20059",
+   "one_liner": "Fixed SGLang sidecar to forward video sampling options to SGLang 1.0.0+ instead of rejecting them.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6112",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6112,
+   "title": "[Store] Reduce Store-RS route memory with shared descriptors and keys",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6112",
+   "one_liner": "Reduces Store-RS route-table memory by sharing descriptors and keys, slight GET slowdown.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-5850",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 5850,
+   "title": "[Bugfix][Wheel] Accept a positional replication config for raw Store-RS batch writes",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/5850",
+   "one_liner": "Accept positional replication config in Store-RS batch writes, fixing a TypeError for SGLang users.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20453",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20453,
+   "title": "fix(sglang): [cherry-pick 1.8.0] refuse a language-only engine at sidecar startup (#20092)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20453",
+   "one_liner": "Cherry-pick: refuse language-only SGLang engine at sidecar startup to prevent misconfiguration.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20430",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20430,
+   "title": "fix(container): add pyarrow to the vLLM runtime image for the AIS prefill router",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20430",
+   "one_liner": "Adds pyarrow to vLLM runtime image so AIS prefill router starts instead of crashing.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20441",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20441,
+   "title": "fix(container): [cherry-pick 1.8.0] add pyarrow to the vLLM runtime image for the AIS prefill router (#20430)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20441",
+   "one_liner": "Cherry-pick adds pyarrow to vLLM runtime image for AIS prefill router.",
+   "total": 1.1
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20425",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20425,
+   "title": "fix(ci): OPS-10188 give the DGDR deploy tests a planner image with the AISim tables",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20425",
+   "one_liner": "Fix DGDR CI by embedding AISim tables in a planner image, avoiding rate-limited downloads.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20396",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20396,
+   "title": "feat(fpm): publish worker metrics on load changes",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20396",
+   "one_liner": "Adds optional on-change publication policy for forward-pass metrics to cut event-plane traffic.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20362",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20362,
+   "title": "fix(deploy): [cherry-pick 1.8.0] bump Grove and KAI Scheduler (#20194)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20362",
+   "one_liner": "Bump Grove to v0.2.1-beta1 and KAI Scheduler to 0.19.1 in Kubernetes deploy chart.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19912",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19912,
+   "title": "feat(frontend): accept zstd-compressed JSON request bodies",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19912",
+   "one_liner": "Adds zstd-compressed JSON request support to inference HTTP frontend, applying size limits to compressed and decoded bodies.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19593",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19593,
+   "title": "feat(fault-tolerance): add dynamo-ft-controller for vLLM rank-loss recovery",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19593",
+   "one_liner": "Adds an opt-in Rust controller that recovers vLLM wide-EP deployments after a rank dies.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6202",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6202,
+   "title": "[CI/Build] Replace merge queue CI with post-merge checks and scheduled E2E",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6202",
+   "one_liner": "Replaces merge queue CI with post-merge checks and scheduled E2E status reporting for Mooncake.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20261",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20261,
+   "title": "feat(backend-common): experimental engine plugins",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20261",
+   "one_liner": "Adds a plugin registry for engine backends, enabling new engines via a single crate and factory.",
+   "total": 0.9
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20402",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20402,
+   "title": "build(deps): [release/1.8.0] adopt AISim 0.15.0 RC2",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20402",
+   "one_liner": "Bump AISim to 0.15.0 RC2 for release, including SGLang native counter checksum fix.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-18901",
+   "repo": "ai-dynamo/dynamo",
+   "number": 18901,
+   "title": "fix(frontend): expose client-safe tool validation messages",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/18901",
+   "one_liner": "Expose specific tool validation errors to OpenAI Responses clients instead of generic 400.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-5187",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 5187,
+   "title": "[Build] Download dependencies before compilation",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/5187",
+   "one_liner": "Prefetches dependencies before compilation to improve Docker/native build caching.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20381",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20381,
+   "title": "build(container): exclude uncompiled deploy and example directories from root Docker context",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20381",
+   "one_liner": "Excludes uncompiled directories from Docker build context to keep runtime images clean.",
+   "total": 0.6
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20471",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20471,
+   "title": "fix(ci): [cherry-pick 1.8.0] run the DGDR deploy tests and operator cluster tests on a planner image with the AISim tables (#20425, #20459)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20471",
+   "one_liner": "CI fix: run deploy and operator tests on an image with AISim tables to avoid startup downloads.",
+   "total": 0.4
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20366",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20366,
+   "title": "chore(runtime): [cherry-pick 1.8.0] warn that the default response plane changes to velo in v2.0.0 (#20271, #20373)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20366",
+   "one_liner": "Adds a startup warning that the default response plane changes to velo in v2.0.0.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-18398",
+   "repo": "ai-dynamo/dynamo",
+   "number": 18398,
+   "title": "test(runtime): pin scrape arrival order in the /metrics gate test",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/18398",
+   "one_liner": "Test-only fix pins scrape order and bounds waits in /metrics gate test, stopping CI hangs.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6247",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6247,
+   "title": "[CI/Build] Remove brittle stdout validation for XPU EP test",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6247",
+   "one_liner": "Removed brittle stdout assertions in XPU CI verification to rely on exit status.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6193",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6193,
+   "title": "[Store-RS] Refresh locked Rust dependencies",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6193",
+   "one_liner": "Updates Rust dependency lockfile versions for Mooncake Store-RS (Tokio, clap, etc.).",
+   "total": 0.3
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6104",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6104,
+   "title": "[CI/Build] Exercise K8s Lease failover from a published Store wheel",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6104",
+   "one_liner": "Adds a CI smoke test for K8s lease failover from a published wheel.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20457",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20457,
+   "title": "docs(sidecar): [cherry-pick 1.8.0] drop experimental label, add migration guide and protocol version matrix (#19850)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20457",
+   "one_liner": "Docs-only cherry-pick: promote Sidecar Backends from experimental, add migration guide and protocol matrix.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20442",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20442,
+   "title": "build(container): [cherry-pick 1.8.0] exclude uncompiled deploy and example directories from root Docker context (#20381)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20442",
+   "one_liner": "Excludes unused deploy and example directories from Docker build context to reduce image build size.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20419",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20419,
+   "title": "refactor(runtime): split push_router.rs into submodules",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20419",
+   "one_liner": "Split push_router.rs into submodules; no behavior change.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20373",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20373,
+   "title": "fix(runtime): say the response plane default changes in v2.0.0, not v1.10",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20373",
+   "one_liner": "Corrected version number in warning and documentation for response plane default change.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-19850",
+   "repo": "ai-dynamo/dynamo",
+   "number": 19850,
+   "title": "docs(sidecar): drop experimental label, add migration guide and protocol version matrix",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/19850",
+   "one_liner": "Removed experimental label and added migration guide and protocol version matrix for sidecar backends.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "lmcache-lmcache-7327",
+   "repo": "LMCache/LMCache",
+   "number": 7327,
+   "title": "[Refactor][MP] Explicitly inherit the DMAEngine protocol",
+   "url": "https://github.com/LMCache/LMCache/pull/7327",
+   "one_liner": "Refactored DMAEngine protocol location; no behavior change for users.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "lmcache-lmcache-7134",
+   "repo": "LMCache/LMCache",
+   "number": 7134,
+   "title": "[Tests] Split tests/v1/platform into base/ and devices/<vendor>/",
+   "url": "https://github.com/LMCache/LMCache/pull/7134",
+   "one_liner": "Reorganized platform tests into base/ and vendor-specific directories, no behavior change.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6175",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6175,
+   "title": "[CI/Build] Support targeted manual E2E triggers",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6175",
+   "one_liner": "CI workflow refactor adding manual E2E triggers and comment controls; no inference behavior changes.",
+   "total": 0.0
+  }
+ ],
+ "noise_count": 15,
+ "failed_repos": [
+  "vllm-project/vllm",
+  "sgl-project/sglang",
+  "NVIDIA/Megatron-LM",
+  "pytorch/pytorch",
+  "triton-lang/triton",
+  "NVIDIA/TensorRT-LLM",
+  "ggml-org/llama.cpp"
+ ]
+}
