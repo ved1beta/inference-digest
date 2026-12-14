@@ -1,0 +1,2235 @@
+{
+ "date": "2026-12-13",
+ "entries": [
+  {
+   "rank": 1,
+   "pr": {
+    "repo": "sgl-project/sglang",
+    "number": 51884,
+    "title": "[Fix] gemma4: Scope FA4 image masks to sliding-window layers",
+    "body": "## Motivation\n\nFixes #51861. This extends the Gemma 4 sliding-window fix in #51778 to FA4 and hybrid FA3/FA4 prefill.\n\nGemma 4 allows tokens within the same image to attend bidirectionally only in sliding-window layers. The FA4 path dropped `sliding_layers_only` when preparing image ranges. As a result, full-attention layers could see future image tokens, and narrow full-attention layers on FA3 switched to FA4 unnecessarily.\n\n## Modifications\n\n- `Gemma4ForConditionalGeneration.prepare_attn_masks` passes `sliding_layers_only` alongside the image ranges in `FlashAttentionMetadata`. The flag defaults to `False` for direct metadata callers. DiffusionGemma explicitly passes `False` to allow bidirectional image attention on full layers.\n- `FlashAttentionBackend.forward_extend` computes `use_image_mask` inline and uses it for both FA version selection and mask installation. Text-only requests short-circuit at the image-range check.\n- On the hybrid backend, narrow full-attention layers stay on FA3, 512-wide full-attention layers use FA4 for head width, and sliding-window layers use FA4 for the image mask. Both kinds of full-attention layer stay causal for Gemma 4.\n\n## Test Results\n\n```bash\npytest -v test/registered/attention/unittests/dense/test_fa3_fa4_hybrid.py::TestFa4ImageMaskLayerScoping\n```\n\n**NVIDIA B200 (SM100), FA4, head dimension 128.** All three numerical cases passed against the corresponding attention reference. The fixture supplies image ranges and the scoping flag directly to the backend.\n\n| Case | Expected attention within an image |\n| --- | --- |\n| Gemma 4, full attention | Causal |\n| Gemma 4, sliding window | Bidirectional |\n| DiffusionGemma opt-out, full attention | Bidirectional |\n\nA separate test mocks the attention kernel to check that FA4 full layers preserve caller-provided `score_mod` and `aux_tensors`. On SM90 it also checks the three hybrid routing cases, including the 512-wide full layer.\n\n## Checklist\n\n- [x] Format your code according to the [Format code with pre-commit](https://docs.sglang.io/developer_guide/contribution_guide.html#format-code-with-pre-commit).\n- [x] Add unit tests according to the [Run and add unit tests](https://docs.sglang.io/developer_guide/contribution_guide.html#run-and-add-unit-tests).\n- [ ] Update documentation according to [Write documentations](https://docs.sglang.io/developer_guide/contribution_guide.html#write-documentations). *(N/A — internal FA4 mask bugfix; docstring updated)*\n- [x] Provide accuracy and speed benchmark results according to [Test the accuracy](https://docs.sglang.io/developer_guide/contribution_guide.html#test-the-accuracy) and [Benchmark the speed](https://docs.sglang.io/developer_guide/contribution_guide.html#benchmark-the-speed). *(live GPU FA4 accuracy verified)*\n- [x] Follow the SGLang code style [guidance](https://docs.sglang.io/developer_guide/contribution_guide.html#code-style-guidance).\n\n<!-- pr-states:start -->\n---\n### CI States\n\nLatest PR Test (Base): <!-- slot:pr-test:start -->:white_check_mark: [Run #46702313150](https://github.com/sgl-project/sglang/actions/runs/46702313150)<!-- slot:pr-test:end -->\nLatest PR Test (Extra): <!-- slot:pr-test-extra:start -->⊘ **Skipped** -- add the `run-ci-nv-extra` label to opt in.<!-- slot:pr-test-extra:end -->\nLatest PR Test (AMD ROCm 10): <!-- slot:pr-test-amd:start -->:warning: [Run #46702315156](https://github.com/sgl-project/sglang/actions/runs/46702315156)<!-- slot:pr-test-amd:end -->\n\n> [!TIP]\n> Base CI only covers the core cases, and its workload may not exercise your change. Use `/rerun-test` to run the tests your change touches, or copy this prompt for an agent:\n>\n> ```text\n> Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md\n> ```\n<!-- pr-states:end -->\n",
+    "author": "lnkerr",
+    "url": "https://github.com/sgl-project/sglang/pull/51884",
+    "labels": [
+     "run-ci"
+    ],
+    "files": [
+     "python/sglang/srt/layers/attention/flashattention_backend.py",
+     "python/sglang/srt/models/gemma4_mm.py",
+     "test/registered/attention/unittests/dense/test_fa3_fa4_hybrid.py"
+    ],
+    "files_truncated": false,
+    "additions": 266,
+    "deletions": 5,
+    "merged_at": "2026-12-13T07:09:33Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fixed Gemma 4 FA4 prefill losing causal masks, causing silent wrong outputs on full-attention layers.",
+    "impact": 5,
+    "impact_why": "Silent wrong outputs on real models with no error, potentially severe.",
+    "reach": 3,
+    "reach_why": "Affects Gemma 4 on FA4/hybrid backends, a meaningful but not universal subset.",
+    "lesson": 4,
+    "lesson_why": "Shows how a dropped bool flag breaks mask scoping; pattern applies to other frameworks.",
+    "silent_wrong_output": true
+   },
+   "total": 4.1,
+   "related": [],
+   "research": {
+    "headline": "FA4 let Gemma 4 full-attention layers see future image tokens during prefill",
+    "why_it_matters": "Gemma 4 image prefill on `--attention-backend fa4` (and fa3 layers upgraded to FA4 for 512-wide heads) applied the bidirectional image mask on full-attention layers that must stay causal, silently corrupting outputs.",
+    "lesson": "A scope flag must travel with the tensor it qualifies. Passing only image ranges to a backend lets mask installation fire on every layer; carry the policy in forward metadata and gate mask and kernel selection per layer.",
+    "what_changed": {
+     "text": "Adds `image_mask_sliding_layers_only` (default False) to `FlashAttentionMetadata`; `Gemma4ForConditionalGeneration.prepare_attn_masks` sets it from `sliding_layers_only` alongside the image ranges. `FlashAttentionBackend.forward_extend` computes `use_image_mask` inline and uses it for both FA-version selection and mask installation, so narrow full-attention layers stay on FA3.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/51884/files",
+     "quote": "image_mask_sliding_layers_only: bool = False"
+    },
+    "who_is_affected": {
+     "text": "Gemma 4 vision checkpoints with `use_bidirectional_attention=\"vision\"` on FA4 and hybrid FA3/FA4 prefill on SM90/SM100. Text-only requests short-circuit at the image-range check; DiffusionGemma explicitly passes False and keeps bidirectional full-layer image attention.",
+     "source_url": "https://github.com/sgl-project/sglang/issues/51861",
+     "quote": "Use a public Gemma 4 vision checkpoint with `use_bidirectional_attention=\"vision\"`, such as `google/gemma-4-31B-it`, and an image prefill with `--attention-backend fa4`."
+    },
+    "surfaced": {
+     "text": "Found by code inspection and a reviewer comment on the Triton fix PR #51778, filed as issue #51861; no failing model run was observed and the PR likewise reports no full-model accuracy run.",
+     "source_url": "https://github.com/sgl-project/sglang/issues/51861",
+     "quote": "This report is based on code inspection and the reviewer finding at https://github.com/sgl-project/sglang/pull/51778#discussion_r4642747893; a full-model FA4 accuracy run has not been performed."
+    },
+    "reporting_issue": {
+     "text": "Issue #51861: Gemma 4 FA4 image masks ignore sliding_layers_only on full-attention layers.",
+     "source_url": "https://github.com/sgl-project/sglang/issues/51861",
+     "quote": "[Bug] Gemma 4 FA4 image masks ignore sliding_layers_only on full-attention layers (closed)"
+    },
+    "root_cause": {
+     "text": "The FA4 branch of `prepare_attn_masks` installed `image_token_ranges` but dropped the `sliding_layers_only` scope; `forward_extend` installed `make_image_mask_mod(window_size[0])` whenever ranges existed, including full-attention layers.",
+     "source_url": "https://github.com/sgl-project/sglang/issues/51861",
+     "quote": "Gemma 4's `prepare_attn_masks` accepts `sliding_layers_only=True`, but the FA4 branch installs `forward_metadata.image_token_ranges` and returns without carrying that scope."
+    },
+    "fix": {
+     "text": "`forward_extend` derives `use_image_mask` from the ranges plus the scoping flag and a non-negative `layer.sliding_window_size`, and passes it to `_ver_for(needs_fa4=...)` and the mask-install branch. On the hybrid backend both full-attention layer kinds stay causal; sliding layers get FA4 for the image mask.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/51884",
+     "quote": "`FlashAttentionBackend.forward_extend` computes `use_image_mask` inline and uses it for both FA version selection and mask installation."
+    },
+    "regression_test": {
+     "text": "`TestFa4ImageMaskLayerScoping` in test/registered/attention/unittests/dense/test_fa3_fa4_hybrid.py checks three numerical cases (full causal, sliding bidirectional, DiffusionGemma opt-out bidirectional) and, with a mocked kernel, hybrid routing and `score_mod`/`aux_tensors` preservation.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/51884",
+     "quote": "**NVIDIA B200 (SM100), FA4, head dimension 128.** All three numerical cases passed against the corresponding attention reference."
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 2,
+   "pr": {
+    "repo": "sgl-project/sglang",
+    "number": 57424,
+    "title": "[Fix] diffusion-residency: Run mixed-dtype component uses on dtype copies",
+    "body": "## Summary\n\n- Fixes Wan2.1 I2V output changing after a server's first request when the VAE is resident, component-offloaded or snapshot-offloaded. The first bf16 decode rounded the fp32 VAE encoder weights, so every later request encoded the input image with rounded weights. Behind the default server warmup, that meant every user request. Every request and every placement now gives the output of an unrounded fp32 encode followed by a bf16 decode.\n- Fixes a layerwise-offloaded Wan2.1 I2V VAE decoding in fp32 instead of the declared bf16. It now matches the other placements bit for bit, and decode drops from 364 ms to 323 ms (832x480x9, one RTX 5090). The 2-GPU H100 CI uses this placement, so the three Wan2.1 I2V GTs are regenerated and pinned here.\n\nDepends on #57398; this PR is stacked on its branch.\n\n## Motivation\n\nThe Wan2.1 I2V VAE has two declared uses:\n\n- `ImageVAEEncodingStage` encodes in fp32 (`vae_precision`).\n- `DecodingStage` decodes in bf16 (`vae_decode_precision`).\n\nResident, component-offload and snapshot-offload cast the component in place for each use. The first decode therefore rounds the fp32 encoder weights to bf16, and every later encode reads the rounded weights.\n\nObserved on Wan2.1-I2V-14B-480P, one RTX 5090, 832x480x9, 4 steps, seed 42:\n\n- With `--warmup-mode off`, requests 1/2/3 give `b1697dab` / `39a1ba08` / `39a1ba08` in all three placements.\n- With the default warmup, the warmup request does the rounding, so every user request gives `39a1ba08`. Requests agree with each other, but none of them uses the checkpoint's encoder.\n- The conditioning cache key does not cover weight values. With the cache on, image B requested after image A gives `69b7752f`, while B on a fresh server gives `60151f8d`.\n\n#57398 leaves a layerwise component uncast when its uses disagree on dtype. A layerwise I2V VAE therefore decodes in fp32 (`c75eea8e`), and that output differs from every other placement. On the 2-GPU H100 CI, auto places the I2V VAE in layerwise offload, so today's CI GT records an fp32 decode.\n\nSo the same request gives different output depending on which request it is and where the VAE is placed. That affects Wan2.1 I2V 480P/720P and TurboWan I2V.\n\n## Modifications\n\n- `ComponentResidencyManager` sets `keep_load_dtype` on a component's strategy when its declared uses name more than one dtype. With the shipped configs, only the Wan2.1 I2V VAE qualifies. Components whose uses agree keep today's in-place cast.\n- A `keep_load_dtype` component never casts its weights. A use in another dtype runs on copies, through the new `use_dtype_copies.py` (`enter_use_dtype` / `leave_use_dtype`):\n  - Resident keeps the copies until a use in another dtype. Consecutive bf16 uses cast once, and an I2V request casts once instead of twice.\n  - Component- and snapshot-offload build device copies and drop them when the use finishes. If a previous use left the originals on the device, they go back to the host once copied. That is the same async D2H the end of the use made, issued earlier, so the decode holds only the bf16 copies, as on main.\n  - Layerwise (`LayerwiseOffloadManager.set_use_dtype`) casts each streamed layer after its H2D, and points the non-layer weights at copies. The host stores keep the originals.\n- Weight updates, sleep, snapshot restore and layerwise parking release the copies first, so each acts on the originals.\n- `SGL_TEST_FILES_CI_DATA_REVISION` moves to sgl-project/ci-data-diffusion@2fcca6b. It sits on top of the previous pin `a7b0313` and replaces only the H100 frames of `wan2_1_i2v_14b_480P_2gpu`, `wan2_1_i2v_14b_720P_2gpu` and `wan2_1_i2v_14b_lora_2gpu`.\n\n## Accuracy Tests\n\n**Placements and requests.** Wan2.1-I2V-14B-480P, one RTX 5090, 832x480x9, 4 steps, seed 42. Output sha256[:8] of the mp4, requests 1/2/3:\n\n| VAE placement | `85d46f4` (before), warmup off | this PR, warmup off | this PR, default warmup |\n|---|---|---|---|\n| resident | `b1697dab` / `39a1ba08` / `39a1ba08` | `b1697dab` x3 | `b1697dab` x3 |\n| component-offload | `b1697dab` / `39a1ba08` / `39a1ba08` | `b1697dab` x3 | |\n| snapshot-offload | `b1697dab` / `39a1ba08` / `39a1ba08` | `b1697dab` x3 | |\n| layerwise | `c75eea8e` x3 (fp32 decode) | `b1697dab` x3 | `b1697dab` x3 |\n\nAt 1280x720x81 with image A then image B, component-offload, resident and layerwise all give B = `9660ad24` here, against `4acb042d` (rounded encode) before.\n\n**Independent reference on the CI requests.** Each I2V case's request is sent through the test harness's own request function: the CI's image, prompt, LoRA and sampling, 50 steps. It runs on one RTX 5090 instead of two H100s. No H100 was free.\n\n- The reference is #57398's head (`2d3f6b6`) with the VAE resident and `--warmup-mode off`. Its encode reads the checkpoint's fp32 weights before any decode can round them, and its decode runs in bf16.\n- This PR runs with the VAE layerwise-offloaded, as on the CI, and the default warmup.\n\n| case | reference mp4 sha256[:16] | this PR | today's CI path (`2d3f6b6`, VAE layerwise, fp32 decode) |\n|---|---|---|---|\n| `wan2_1_i2v_14b_480P_2gpu` (624x624x25) | `25377762aa14665b` | identical (requests 1 and 2; also with the VAE resident) | `55f1c9430a0d2e8c`: SSIM 0.950-0.953, PSNR 34.7-37.9 dB vs. the reference |\n| `wan2_1_i2v_14b_720P_2gpu` (960x960x25) | `3cadbbceb726a3eb` | identical | |\n| `wan2_1_i2v_14b_lora_2gpu` (960x960x25) | `abf4f93239217214` | identical | |\n\n**CI GT.** The new H100 GT comes from `diffusion-ci-gt-gen` on `f32c60e6` with `publish=false` ([run 48912940004](https://github.com/sgl-project/sglang/actions/runs/48912940004)). It runs on two H100s, where auto places the VAE in layerwise as in the CI test. The later commits do not change the layerwise path.\n\n- The test harness resolves all nine frames from the new pin, and each is byte-identical to that run's artifact.\n- On #57398's CI, 480P and 720P matched their old GT exactly, so this output reproduces on H100.\n- The LoRA GT had not been refreshed for Torch 2.15 and was already at SSIM 0.902 on its last frame (threshold 0.9).\n\nNew vs. old H100 GT, with each case's metrics:\n\n| case | CLIP | SSIM | PSNR (dB) | result vs. old GT |\n|---|---|---|---|---|\n| 480P | 0.993-0.997 | 0.946-0.953 | 34.7-37.8 | pass |\n| 720P | 0.996-0.999 | 0.943-0.959 | 34.0-36.2 | pass |\n| LoRA | 0.966-0.995 | 0.905-0.940 | 31.6-34.2 | fail (last frame CLIP 0.966 < 0.97) |\n\nThe 480P differences are the same size as today's fp32 decode against the bf16-decode reference on the 5090. A single-5090 run cannot stand in for the H100 GT: its mid and last frames are already far from it before this change (SSIM 0.22).\n\n**Unit tests.**\n\n- Seven new cases fail before the change they guard and pass here. They cover resident, component-offload, snapshot-offload, layerwise, a component-offload decode that starts with the fp32 VAE still on the device, weight update / sleep, and which components keep the load dtype.\n- `test_component_residency.py` and `test_layerwise_offload.py` pass on an idle GPU.\n- `test_component_offload_warmup_preload_partial_oom_moves_module_to_cpu[*-ComponentOffloadStrategy]` fails when another process keeps the GPU busy. It fails the same way on `2d3f6b6`, so this PR does not cause it.\n\n## Speed Tests and Profiling\n\nOne RTX 5090. The servers were interleaved, 2-3 servers x 8 requests per row. The requests fall into a fast and a slow cluster on this machine, on both commits, so the end-to-end figures below are medians of the fast cluster.\n\n- End-to-end time is unchanged within noise in every placement.\n  - resident: 6151 / 6169, 6166 / 6177 and 6266 / 6225 ms (before / after, three rounds)\n  - component-offload: 6220 / 6214 ms, and 6224 / 6209 ms in a second round (main / this PR)\n  - layerwise: 6228 / 6182 ms\n- Layerwise decode: 364 to 323 ms, from the bf16 decode.\n- Encode, timed with `SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1`: 508.6 to 510.8 ms. The 2.2 ms comes from the weight values, not from the code path: with the weights pre-rounded through bf16, this PR encodes in 509.1 ms. The weights are 256-byte aligned either way.\n- Casting: 1.7 ms per request against 4.4 ms for the two in-place casts.\n- Component-offload: decode 321 ms on main, 314 ms here. On main, loading the VAE for encode converts its bf16 host copy back to fp32 on the CPU and then copies it synchronously, 38-41 ms of host time. Here it is an async fp32 H2D of about 5 ms.\n\n**Decode memory.** 1280x720x81, 2 steps, one RTX 5090, transformer layerwise, `--warmup-mode off`. Decode-stage peak allocated:\n\n| VAE placement | before (`2d3f6b6`) | this PR |\n|---|---|---|\n| resident | 4750 MiB | 5249 MiB |\n| component-offload | 4741 MiB | 4741 MiB |\n| layerwise | 7439 MiB (fp32 decode) | 4747 MiB |\n\n- In this configuration the request's peak is in denoise (7.7 GB), so the request peak does not change.\n- Resident holds the fp32 VAE next to its bf16 copies, 0.5 GB more than the main branch. The main branch saves that 0.5 GB by keeping the rounded weights, and an unrounded fp32 encode needs the fp32 weights resident. With the transformer also resident, denoise and decode need similar activation memory, so decode can set the peak. A server with less than 0.5 GB to spare there could then run out of memory where the main branch fits.\n- The auto planner counts a resident VAE at its fp32 size, not counting the 254 MB of bf16 copies during decode. On the CI's H100s it keeps the VAE layerwise (0/15 resident layers), so this does not come up there.\n\n## Not tested\n\n- The 2-GPU H100 CI cases with the new pin.\n- The MPS layerwise path, which this PR does not change. It still casts in place.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n<!-- pr-states:start -->\n---\n### CI States\n\nLatest PR Test (Base): <!-- slot:pr-test:start -->:white_check_mark: [Run #49053314064](https://github.com/sgl-project/sglang/actions/runs/49053314064)<!-- slot:pr-test:end -->\nLatest PR Test (Extra): <!-- slot:pr-test-extra:start -->⊘ **Skipped** -- add the `run-ci-nv-extra` label to opt in.<!-- slot:pr-test-extra:end -->\nLatest PR Test (AMD ROCm 10): <!-- slot:pr-test-amd:start -->:x: [Run #49053313933](https://github.com/sgl-project/sglang/actions/runs/49053313933)<!-- slot:pr-test-amd:end -->\n\n> [!TIP]\n> Base CI only covers the core cases, and its workload may not exercise your change. Use `/rerun-test` to run the tests your change touches, or copy this prompt for an agent:\n>\n> ```text\n> Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md\n> ```\n<!-- pr-states:end -->\n",
+    "author": "mickqian",
+    "url": "https://github.com/sgl-project/sglang/pull/57424",
+    "labels": [
+     "run-ci",
+     "diffusion"
+    ],
+    "files": [
+     "python/sglang/multimodal_gen/runtime/managers/memory_managers/component_manager.py",
+     "python/sglang/multimodal_gen/runtime/managers/memory_managers/component_residency_strategies.py",
+     "python/sglang/multimodal_gen/runtime/managers/memory_managers/layerwise_offload.py",
+     "python/sglang/multimodal_gen/runtime/managers/memory_managers/memory_occupation_controller.py",
+     "python/sglang/multimodal_gen/runtime/managers/memory_managers/use_dtype_copies.py",
+     "python/sglang/multimodal_gen/runtime/post_training/weights_updater.py",
+     "python/sglang/multimodal_gen/test/test_utils.py",
+     "python/sglang/multimodal_gen/test/unit/test_component_residency.py",
+     "python/sglang/multimodal_gen/test/unit/test_layerwise_offload.py"
+    ],
+    "files_truncated": false,
+    "additions": 411,
+    "deletions": 13,
+    "merged_at": "2026-12-13T15:29:02Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix mixed-dtype VAE weight rounding in SGLang diffusion memory managers, making outputs consistent and decode faster.",
+    "impact": 5,
+    "impact_why": "Silent wrong outputs for all Wan2.1 I2V requests; output changed with request history and placement.",
+    "reach": 3,
+    "reach_why": "Affects a common diffusion model family (Wan2.1 I2V) across multiple memory placement strategies.",
+    "lesson": 4,
+    "lesson_why": "Highlights in-place dtype casting corrupting weights for mixed-precision ops; copy-on-use pattern is broadly applicable.",
+    "silent_wrong_output": true
+   },
+   "total": 4.1,
+   "related": [],
+   "research": {
+    "headline": "First bf16 VAE decode rounded fp32 encoder weights, changing later Wan2.1 I2V outputs",
+    "why_it_matters": "Wan2.1 I2V output differed from request to request and by VAE placement. Behind the default warmup, every user request encoded its image with weights the first decode had rounded to bf16.",
+    "lesson": "Never cast a component in place when its declared uses disagree on dtype. Keep the load-dtype originals and run the other-dtype use on copies, releasing them before weight updates, sleep or snapshot restore.",
+    "what_changed": {
+     "text": "A component whose uses declare more than one dtype now keeps its load-dtype weights. A use in another dtype runs on copies through enter_use_dtype and leave_use_dtype. This covers resident, component-offload, snapshot-offload and layerwise placements.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57424",
+     "quote": "A `keep_load_dtype` component never casts its weights. A use in another dtype runs on copies, through the new `use_dtype_copies.py` (`enter_use_dtype` / `leave_use_dtype`)"
+    },
+    "who_is_affected": {
+     "text": "The 2-GPU H100 CI places the I2V VAE in layerwise offload, so its recorded ground truth came from an fp32 decode. The three Wan2.1 I2V ground truths are regenerated at a new CI data pin.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57424",
+     "quote": "On the 2-GPU H100 CI, auto places the I2V VAE in layerwise offload, so today's CI GT records an fp32 decode."
+    },
+    "surfaced": {
+     "text": "The author saw request 1 produce one video hash and requests 2 and 3 another, on one RTX 5090 at 832x480x9 with warmup off, in all three of resident, component-offload and snapshot-offload.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57424",
+     "quote": "With `--warmup-mode off`, requests 1/2/3 give `b1697dab` / `39a1ba08` / `39a1ba08` in all three placements."
+    },
+    "reporting_issue": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "root_cause": {
+     "text": "Resident, component-offload and snapshot-offload cast the Wan2.1 I2V VAE in place for each use. The first bf16 decode rounded the fp32 encoder weights, and the conditioning cache key does not cover weight values.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57424",
+     "quote": "The first decode therefore rounds the fp32 encoder weights to bf16, and every later encode reads the rounded weights."
+    },
+    "fix": {
+     "text": "ComponentResidencyManager sets keep_load_dtype when a component's declared uses name more than one dtype. LayerwiseOffloadManager.set_use_dtype casts each streamed layer after its H2D while host stores keep the originals.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57424",
+     "quote": "`ComponentResidencyManager` sets `keep_load_dtype` on a component's strategy when its declared uses name more than one dtype."
+    },
+    "regression_test": {
+     "text": "The new cases cover resident, component-offload, snapshot-offload, layerwise, a decode starting with the fp32 VAE on device, weight update and sleep, and which components keep the load dtype.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57424",
+     "quote": "Seven new cases fail before the change they guard and pass here."
+    },
+    "affected_versions": {
+     "text": "Only the Wan2.1 I2V VAE qualifies among shipped configs, so its 480P and 720P models and TurboWan I2V are affected. The layerwise fp32 decode came from the parent PR #57398's branch, which this PR is stacked on.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57424",
+     "quote": "That affects Wan2.1 I2V 480P/720P and TurboWan I2V."
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 3,
+   "pr": {
+    "repo": "sgl-project/sglang",
+    "number": 57501,
+    "title": "[Fix] cuda-graph: Initialize full-backend forward metadata inside prefill CUDA graph capture",
+    "body": "## Motivation\nDuring full-backend prefill CUDA graph capture (`self._is_full_backend == True`), `PrefillCudaGraphRunner._run_forward` invoked the layer model before calling `attn_backend.init_forward_metadata_in_graph(forward_batch)`, allowing attention kernels that rely on in-graph device metadata updates to read stale or empty metadata on replay.\n\n## Changes\n- Invoke `self.model_runner.attn_backend.init_forward_metadata_in_graph(forward_batch)` inside `self._prefill_forward_context(forward_batch)` when `self._is_full_backend` is true, leaving breakable-capture lifecycles unchanged.\n- Add `test_full_prefill_prepares_device_metadata_before_attention` in `test/registered/unit/model_executor/test_prefill_cuda_graph_runner_helpers.py`.\n\n## Verification\n- `pytest test/registered/unit/model_executor/test_prefill_cuda_graph_runner_helpers.py` (6 passed, 13 subtests passed).\n- `pre-commit` checks (`check-ast`, `detect-private-key`, `debug-statements`, `isort`, `ruff`, `ruff-format`, `codespell`) passed.\n\n<!-- pr-states:start -->\n---\n### CI States\n\nLatest PR Test (Base): <!-- slot:pr-test:start -->:white_check_mark: [Run #49020510584](https://github.com/sgl-project/sglang/actions/runs/49020510584)<!-- slot:pr-test:end -->\nLatest PR Test (Extra): <!-- slot:pr-test-extra:start -->⊘ **Skipped** -- add the `run-ci-nv-extra` label to opt in.<!-- slot:pr-test-extra:end -->\nLatest PR Test (AMD ROCm 10): <!-- slot:pr-test-amd:start -->:hourglass_flowing_sand: [Run #49020512874](https://github.com/sgl-project/sglang/actions/runs/49020512874)<!-- slot:pr-test-amd:end -->\n\n> [!TIP]\n> Base CI only covers the core cases, and its workload may not exercise your change. Use `/rerun-test` to run the tests your change touches, or copy this prompt for an agent:\n>\n> ```text\n> Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md\n> ```\n<!-- pr-states:end -->",
+    "author": "JustinTong0323",
+    "url": "https://github.com/sgl-project/sglang/pull/57501",
+    "labels": [
+     "run-ci"
+    ],
+    "files": [
+     "python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py",
+     "test/registered/unit/model_executor/test_cp_model_interfaces.py",
+     "test/registered/unit/model_executor/test_prefill_cuda_graph_runner_helpers.py"
+    ],
+    "files_truncated": false,
+    "additions": 75,
+    "deletions": 0,
+    "merged_at": "2026-12-13T06:18:25Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix prefill CUDA graph capture to init forward metadata before attention, preventing stale reads on replay.",
+    "impact": 5,
+    "impact_why": "Fixes silent wrong outputs during CUDA graph replay; a correctness bug affecting common inference paths.",
+    "reach": 4,
+    "reach_why": "Affects all full-backend prefill CUDA graph users; CUDA graphs are widely used in serving.",
+    "lesson": 3,
+    "lesson_why": "Highlights that metadata initialization must occur inside graph capture scope; a transferable ordering bug pattern.",
+    "silent_wrong_output": true
+   },
+   "total": 4.1,
+   "related": [],
+   "research": {
+    "headline": "Full-backend prefill CUDA graph replays read stale attention metadata, risking wrong outputs",
+    "why_it_matters": "Attention backends that update device metadata inside the graph got stale or empty values on replay, so full-backend prefill CUDA graph users could see wrong attention output.",
+    "lesson": "Anything attention kernels read must be recorded into the graph before the forward runs; replay executes only recorded GPU work, so host-side updates left uncaptured stay stale.",
+    "what_changed": {
+     "text": "PrefillCudaGraphRunner._run_forward now calls attn_backend.init_forward_metadata_in_graph(forward_batch) inside _prefill_forward_context when self._is_full_backend is true, before the layer model forward; breakable-capture lifecycles are unchanged.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57501",
+     "quote": "Invoke `self.model_runner.attn_backend.init_forward_metadata_in_graph(forward_batch)` inside `self._prefill_forward_context(forward_batch)` when `self._is_full_backend` is true, leaving breakable-capture lifecycles unchanged."
+    },
+    "who_is_affected": {
+     "text": "Runs using full-backend prefill CUDA graph capture with attention backends that override init_forward_metadata_in_graph; backends inheriting the no-op base are unaffected.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57501#discussion",
+     "quote": "For backends whose `init_forward_metadata_in_graph` is the base no-op (`AttentionBackend`), zero CUDA graph nodes are recorded and replay adds zero overhead."
+    },
+    "surfaced": {
+     "text": "Found by inspection: full-backend capture invoked the layer model before init_forward_metadata_in_graph, unlike decode_cuda_graph_runner and eagle_draft_cuda_graph_runner. No external bug report is cited.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57501",
+     "quote": "allowing attention kernels that rely on in-graph device metadata updates to read stale or empty metadata on replay"
+    },
+    "reporting_issue": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "root_cause": {
+     "text": "During full-backend capture, _run_forward invoked the layer model before calling init_forward_metadata_in_graph, so device metadata updates were never recorded into the graph and stayed stale on replay; replay only invokes init_forward_metadata_out_graph outside the graph.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57501",
+     "quote": "`PrefillCudaGraphRunner._run_forward` invoked the layer model before calling `attn_backend.init_forward_metadata_in_graph(forward_batch)`"
+    },
+    "fix": {
+     "text": "Guarded call to init_forward_metadata_in_graph added inside _prefill_forward_context, executed only when self._is_full_backend is true and before the attention body is captured.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57501/files",
+     "quote": "# Record device metadata updates before attention reads them."
+    },
+    "regression_test": {
+     "text": "New unit test records metadata init before attention into an op list, replays the ops after mutating static buffers in place, and asserts breakable capture does not invoke init_forward_metadata_in_graph (6 passed, 13 subtests). The reviewer noted it still runs on CPU tensors.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/57501",
+     "quote": "Add `test_full_prefill_prepares_device_metadata_before_attention` in `test/registered/unit/model_executor/test_prefill_cuda_graph_runner_helpers.py`."
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 4,
+   "pr": {
+    "repo": "ggml-org/llama.cpp",
+    "number": 33161,
+    "title": "cuda : use constant V load length when head dim is unpadded",
+    "body": "## Overview\n\nFixes #32871.\n\nIn `fattn-mma-f16.cuh` (line 947), pass the compile-time constant `2*nbatch_V2` as the V load length when `DVp == DV` (no head dim padding needed), and keep the runtime expression when `DVp != DV`. This is a one-line change.\n\nThis drops the stack frame on the 512-head f16 kernel (`ncols1_2-ncols2_8`) from 272 B to 16 B, and raises `pp32000` from ~650 to ~1700 t/s on an RTX A6000 (details below).\n\n## Additional information\n\nBenchmarked on RTX A6000 (`sm_86`, CUDA 12.0) with `gemma-4-12B-it-qat-UD-Q4_K_XL` on `master` (`94a1e4b72`), two runs each:\n\n```bash\nllama-batched-bench -m <model> -c 33000 -ngl 99 -b 2048 -ub 512 -fa on -npp 16000,32000 -ntg 16 -npl 1\n```\n\n| prompt | master (94a1e4b72) | patch |\n|---|---|---|\n| pp16000 | 1052.81 / 1013.20 t/s | 1940.21 / 1950.93 t/s |\n| pp32000 | 652.50 / 652.86 t/s | 1698.78 / 1726.56 t/s |\n\n`test-backend-ops -o FLASH_ATTN_EXT`: 4430/4430 passed before and after\n\nnote: run on a shared GPU with another process active during the first baseline run, so baseline and patched runs were paired back-to-back\n\n## Requirements\n\n- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)\n- AI usage disclosure: YES - used Claude to help locate the issue, write the one-line fix, and run verification.\n",
+    "author": "sunnyadn",
+    "url": "https://github.com/ggml-org/llama.cpp/pull/33161",
+    "labels": [
+     "ggml",
+     "CUDA"
+    ],
+    "files": [
+     "ggml/src/ggml-cuda/fattn-mma-f16.cuh"
+    ],
+    "files_truncated": false,
+    "additions": 6,
+    "deletions": 5,
+    "merged_at": "2026-12-13T16:06:01Z"
+   },
+   "score": {
+    "kind": "performance",
+    "one_liner": "CUDA flash attention uses compile-time constant for V load when head dim unpadded; ~2.6x prefill speedup.",
+    "impact": 4,
+    "impact_why": "2.6x prefill speedup; large speed change on common long-context workloads.",
+    "reach": 4,
+    "reach_why": "CUDA flash attention for most models; head dim unpadded is common.",
+    "lesson": 4,
+    "lesson_why": "Compile-time constants enable huge kernel optimizations; reduces stack and improves codegen.",
+    "silent_wrong_output": false
+   },
+   "total": 4.0,
+   "related": [],
+   "research": {
+    "headline": "Constant V load length unrolls kernel loop, lifting sm_86 prefill up to 2.6x",
+    "why_it_matters": "Since #30285, 512-head models (Gemma-4, DeepSeek-V4-Flash) lost over half their CUDA prefill speed: a runtime V load bound blocked loop unrolling, leaving a 272 B stack frame and hundreds of LDL/STL.",
+    "lesson": "min() to ternary was not enough: a bound derived from the loop variable is constant only if the loop unrolls, which is not guaranteed for large bodies. Short-circuit on DVp == DV so the length is constant, then check SASS.",
+    "what_changed": {
+     "text": "In fattn-mma-f16.cuh, five min(a, b) bounds from #30285 became ternaries, and the V load length in flash_attn_ext_f16_iter now short-circuits when DVp == DV, so i0_diff is a compile-time constant. Padded head sizes keep the runtime path.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33161/files",
+     "quote": "const int i0_diff = ((DVp == DV || i0_stop < DV) ? i0_stop : DV) - i0_start;"
+    },
+    "who_is_affected": {
+     "text": "Models with unpadded head size (DVp == DV, including 512: Gemma-4-12B and 26B-A4B, DeepSeek-V4-Flash, Qwen3.8-27B) on the CUDA f16 MMA flash-attention kernel, confirmed on sm_86 and Volta sm_70. Padded heads (40, 72) keep the old path; HIP kernels see small spill changes.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33161",
+     "quote": "This drops the stack frame on the 512-head f16 kernel (`ncols1_2-ncols2_8`) from 272 B to 16 B, and raises `pp32000` from ~650 to ~1700 t/s on an RTX A6000 (details below)."
+    },
+    "surfaced": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "reporting_issue": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "root_cause": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "fix": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "regression_test": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": "When DVp == DV every V chunk is full, so the load length needs no runtime clamp. Making it constant up front lets the compiler unroll the loop on its own, matching a manual unroll without the roughly 60 lines a ggml_cuda_unroll fix would need.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33161#discussion",
+     "quote": "When DVp == DV (which covers all common head sizes), every chunk is full, so i0_diff is already a constant. The compiler then unrolls the loop on its own and produces the exact same assembly as my manual unroll, with a 16 B stack frame."
+    },
+    "benchmarks": {
+     "text": "RTX A6000 (sm_86), gemma-4-12B-it-qat-UD-Q4_K_XL, master 94a1e4b72 vs patch, two runs: pp16000 1052/1013 vs 1940/1951 t/s; pp32000 about 652 vs 1700 t/s (shared GPU). V100: Gemma-4-26B-A4B 32K prefill 478 to 2598 t/s, Qwen3.8-27B 360 to 1040 t/s.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33161",
+     "quote": "| pp32000 | 652.50 / 652.86 t/s | 1698.78 / 1726.56 t/s |"
+    },
+    "tradeoffs": {
+     "text": "The change trips the HIP register-spill quality check on the FA MMA kernels, with occupancy unchanged and AMD speed numbers not yet posted. The K path still uses a runtime bound; a variant that also short-circuits it measured within 0.4% on V100.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33161#discussion",
+     "quote": "Most increases are just 1 spill, with the largest jump on the 576/512 kernel from 111 to 120, and occupancy didn't regress."
+    },
+    "how_to_enable": {
+     "text": "No flag: it applies automatically with CUDA flash attention (-fa on) on the f16 MMA kernel, once merged (commit 4a32c88 per research notes). test-backend-ops -o FLASH_ATTN_EXT passes 4430/4430 on sm_86 and 4517/4517 on sm_70.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33161",
+     "quote": "4430/4430 passed before and after"
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 5,
+   "pr": {
+    "repo": "vllm-project/vllm",
+    "number": 67561,
+    "title": "[Bugfix][Multimodal] Hash image decode options for video/jpeg frames",
+    "body": "<!-- markdownlint-disable -->\n\n## Overview\n\nFixes #67558. `video/jpeg` frame lists are decoded with the per-request image options (`rgba_background_color`, `image_mode`), but since #54918 a video item's hash only includes `media_io_kwargs[\"video\"]`. Two requests with the same frames and different image options therefore shared processor-cache and prefix-cache entries. This adds `media_io_kwargs[\"image\"]` back to the hash factors of video items in `ProcessorInputs.get_mm_hashes`.\n\n## Claims\n\n- The same `video/jpeg` frames with different image decode options now get different mm hashes, with or without a client-provided `uuid`, so a request is no longer answered with another request's cached frames.\n- Video requests without image options hash exactly as before. Image and audio items are unchanged.\n\n## Validation\n\nUnit test (`tests/multimodal/test_processing.py::test_processor_inputs_video_hashes_include_image_media_io_kwargs`), which covers the three hashing paths: no uuid, uuid without other hash factors, and uuid with `media_io_kwargs[\"video\"]`:\n\n```bash\npytest tests/multimodal/test_processing.py -k include_image_media_io\n```\n\n- Without the fix: `4 failed`, white and black backgrounds give the same video hash in every case.\n- With the fix: `4 passed`.\n\nExisting tests with the fix: `tests/multimodal/test_processing.py`, `tests/multimodal/test_hasher.py`, `tests/multimodal/media/test_video.py` and `tests/multimodal/media/test_image.py`: 208 passed.\n\nTested on a CPU build (x86, Ubuntu 24.04, Python 3.12) at `b73d376`. `ruff check` and `ruff format --check` pass on the changed files.\n\n## Details\n\nRoot cause:\n\n- `VideoMediaIO.load_base64` decodes each `video/jpeg` frame with `self.image_io.load_base64`, so `media_io_kwargs[\"image\"]` changes the frames.\n- Since #54918, `ProcessorInputs.get_mm_hashes` keeps only `media_io_kwargs[modality]` in an item's hash factors, so for video items the image options never reach the key.\n\nChange: `_MODALITY_MEDIA_IO_KWARGS` lists the `media_io_kwargs` keys that affect each modality's decoding, and video items include both `\"video\"` and `\"image\"`.\n\nThe first version of this PR carried the frames' `io_config` into `MultiModalHasher` instead, so only `video/jpeg` items were affected. As @nien-hui pointed out in review, that path is skipped when the request has a `uuid`: the item is either keyed as `uuid:<uuid>` or replaced by the uuid string before hashing. The options have to be part of the request-level hash factors, as they already are for images. The cost is that a `video/mp4` request that also sends image options gets a different key than the same request without them, which only causes a cache miss.\n\n---\n\n<details>\n<summary> Pull Request Checklist </summary>\n\n- [x] I used vLLM's `/pr-checklist` skill. (Mandatory for agents, optional for humans).\n- [x] AI assistance was used during the creation of this PR.\n\n- [x] **Design Fit:** Minimizes impact on core components, reuses existing functionality, and justifies added complexity.\n- [x] **Testing and Validation:** Validates the change and ensures any added tests are meaningful and reliable, with CI coverage or documented CI resource constraints and validation performed outside CI.\n- [x] **Code Quality and Style:** Keeps code and comments clear and concise, and updates relevant documentation and examples.\n- [x] **Pull Request Contents:** Includes a brief summary and relevant links, supports claims with evidence, explains root causes and implementation trade-offs, and follows the contributing guide.\n</details>\n\n\n",
+    "author": "deavgprime",
+    "url": "https://github.com/vllm-project/vllm/pull/67561",
+    "labels": [
+     "bug",
+     "ready",
+     "multi-modality",
+     "verified"
+    ],
+    "files": [
+     "tests/multimodal/test_processing.py",
+     "vllm/multimodal/processing/inputs.py"
+    ],
+    "files_truncated": false,
+    "additions": 44,
+    "deletions": 6,
+    "merged_at": "2026-12-13T13:25:27Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix video frame cache sharing by including image decode options in hash.",
+    "impact": 5,
+    "impact_why": "Silent wrong outputs from shared cache entries on video/jpeg requests with different image options.",
+    "reach": 3,
+    "reach_why": "Affects multimodal video decode users with per-request image settings, not all deployments.",
+    "lesson": 3,
+    "lesson_why": "Cache keys must include all parameters that affect decoding; transferable to other frameworks.",
+    "silent_wrong_output": true
+   },
+   "total": 3.8,
+   "related": [],
+   "research": {
+    "headline": "video/jpeg frame lists reused cached frames across different per-request image options",
+    "why_it_matters": "With --trust-request-mm-kwargs, a request asking for a green video background could be answered from an earlier request's white-background frames, through both the multimodal processor cache and the prefix cache.",
+    "lesson": "A cache key must include every option that changes the decoded bytes, even across modality boundaries. A client uuid bypasses item hashing, so such options belong in the request-level hash factors.",
+    "what_changed": {
+     "text": "`_MODALITY_MEDIA_IO_KWARGS` now maps each modality to the `media_io_kwargs` keys that affect its decoding; video items hash both the \"video\" and \"image\" entries in `ProcessorInputs.get_mm_hashes`.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/67561",
+     "quote": "Change: `_MODALITY_MEDIA_IO_KWARGS` lists the `media_io_kwargs` keys that affect each modality's decoding, and video items include both `\"video\"` and `\"image\"`."
+    },
+    "who_is_affected": {
+     "text": "Servers started with --trust-request-mm-kwargs that receive video as `data:video/jpeg;base64` frame lists together with per-request `media_io_kwargs[\"image\"]`; both processor and prefix cache reuse the wrong frames.",
+     "source_url": "https://github.com/vllm-project/vllm/issues/67558",
+     "quote": "Two requests that send the same frames with different backgrounds get the same hash, so the processor cache and the prefix cache reuse the first request's result for the second one."
+    },
+    "surfaced": {
+     "text": "The issue reporter sent the same 4-frame transparent video with a white, then a green, `rgba_background_color` to Qwen2-VL-2B-Instruct; the second answer came from the first request's frames.",
+     "source_url": "https://github.com/vllm-project/vllm/issues/67558",
+     "quote": "requested background=green: white"
+    },
+    "reporting_issue": {
+     "text": "Issue #67558 reported it on vLLM 0.34.0rc1.dev442+g379a8487a (CPU build); with `--mm-processor-cache-gb 0 --no-enable-prefix-caching` each request gets its own answer.",
+     "source_url": "https://github.com/vllm-project/vllm/issues/67558",
+     "quote": "Requires `--trust-request-mm-kwargs`, which is how per-request `media_io_kwargs` are enabled."
+    },
+    "root_cause": {
+     "text": "`VideoMediaIO.load_base64` decodes each `video/jpeg` frame with the image options, but since #54918 the item hash keeps only the modality's own `media_io_kwargs`.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/67561",
+     "quote": "Since #54918, `ProcessorInputs.get_mm_hashes` keeps only `media_io_kwargs[modality]` in an item's hash factors, so for video items the image options never reach the key."
+    },
+    "fix": {
+     "text": "An earlier revision hashed the frames' `io_config` inside `MultiModalHasher`, which review showed is skipped when the request carries a uuid; the options were moved to request-level hash factors instead.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/67561",
+     "quote": "This adds `media_io_kwargs[\"image\"]` back to the hash factors of video items in `ProcessorInputs.get_mm_hashes`."
+    },
+    "regression_test": {
+     "text": "`test_processor_inputs_video_hashes_include_image_media_io_kwargs` in tests/multimodal/test_processing.py covers no uuid, uuid only, and uuid with video kwargs; the four other multimodal test files pass (208).",
+     "source_url": "https://github.com/vllm-project/vllm/pull/67561",
+     "quote": "Without the fix: `4 failed`, white and black backgrounds give the same video hash in every case."
+    },
+    "affected_versions": {
+     "text": "Builds since #54918 (modality-scoped hash kwargs); reported on 0.34.0rc1.dev442+g379a8487a. Requests with image options but a `video/mp4` video now get a different key, which only costs a cache miss.",
+     "source_url": "https://github.com/vllm-project/vllm/issues/67558",
+     "quote": "vLLM Version                 : 0.34.0rc1.dev442+g379a8487a (git sha: 379a8487a)"
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 6,
+   "pr": {
+    "repo": "sgl-project/sglang",
+    "number": 55303,
+    "title": "[Feat] mem_cache: Support post-capture KV sizing for MLA and DSA KV pools (2/6)",
+    "body": "\n> **Stacked PR 2/6.** #55301 (1/6) is merged; this PR now applies directly on `main` (`50334f15`). Commits: `ffc7c762`, `eed10189`, `4cbddcdc`, `025d3df9`.\n\n**Stack** (each PR targets `main`; review only the commits after the previous branch's tip):\n\n| # | Branch | Tip | Scope |\n| --- | --- | --- | --- |\n| 1 | `yuwei/kv-auto-1-post-capture-headroom` | merged (#55301) | Measured headroom, decode-graph running cap, single gate decision, hybrid linear attention, speculative decoding |\n| 2 | `yuwei/kv-auto-2-mla-dsa-pools` | `025d3df9` | Post-capture sizing for MLA/DSA KV pools, DSA indexer logits reserve |\n| 3 | `yuwei/kv-auto-3-mla-prefill-cg` | `b73f2e21` | MLA prefill CUDA graphs up to `chunked_prefill_size` |\n| 4 | `yuwei/kv-auto-4-auto-sizing-module` | `703388c6` | One decision module with a validated allowlist (default-on where validated) |\n| 5 | `yuwei/kv-auto-5-dcp` | `5602152e` | Decode context parallelism |\n| 6 | `yuwei/kv-auto-6-dp-attention` | `dd2220e1` | DP attention |\n\n## Motivation\n\n`post_capture_kv_sizing_planned` returns False for every MLA model without unified memory, because `MLATokenToKVPool`, `DSATokenToKVPool` and `IndexKeyCache` allocate eagerly with `torch.zeros`. MLA/DSA models therefore keep the fraction-based sizing. On GLM-5.3 (4x B300) that default sits within about 1.1 GB of OOM under an 8K/1K load (fraction 0.898, peak 273.9 / 275.0 GB). Removing the gate alone pushes the fraction to 0.993 and OOMs all four ranks while the DSA pool is created.\n\n## Modifications\n\n- **MLA pool**: `MLATokenToKVPool` gains `post_capture_active`. Each store dtype gets a `KvVmmBufferOwner` that reserves virtual address space only; `finalize_backing` maps physical pages for the final token count after capture. `post_capture_backed_bytes` is implemented.\n- **DSA pool and index cache**: `DSATokenToKVPool` forwards the flag and recomputes `index_buf_size` after the resize. `IndexKeyCache` uses per-page VMM backing. (Under decode context parallelism the index buffer spans the widened slot space; that sizing is fixed in PR 5/6.)\n- **Builders**: `_build_mla_kv_pool` and `_build_dsa_kv_pool` pass the flag only to the plain MLA/DSA classes. Layouts that still allocate eagerly (PageInterleave, HiSparse, LayerSplit, vendor classes) raise under post-capture sizing instead of silently falling back.\n- **DSA KV sharing**: layers that read another layer's latent rows (`skip_kv_layers`, from #47271) get 0 rows from `layer_buffer_rows`, so both the eager and the post-capture path build them as empty tensors outside the VMM owner; finalization, prefix backing and PD registration skip them. PD registration of MLA and index-key buffers now advertises only the rows backed at the current size.\n- **Prefix backing for the post-capture measurement** (`025d3df9`): `ensure_backed_tokens` on the MLA and DSA pools backs the slots the measurement in #55301 writes (synthetic requests of the speculative step) before finalization; the backed prefix is part of the final pool.\n- **Gate**: the blanket MLA check is narrowed to the layouts that cannot be post-capture sized (hisparse, DSA layer split, fp4 KV). These are layout limits, not a tested-model list.\n- **Hybrid linear pools**: `HybridLinearKVPool` forwards `post_capture_active` to its MLA/DSA full-attention child, not only to an MHA child (Kimi-K3.1: 24 DSA + 69 KDA layers). Unit test: `test_hybrid_linear_post_capture_forward.py`.\n- **Autotune before finalization** (`eed10189`): before the pool is backed, a FlashInfer autotune dummy run with a cold cache read random pages of the whole MLA KV range and hit an illegal memory access. During autotune the MLA pool now exposes only a backed prefix (`backed_prefix_view`, decode `max_bs` x `page_size` slots, backed first; those pages end up in the KV pool anyway). DSA and plain MLA take the same path, and plain MLA still autotunes its runner choice. Trade-off: autotune sees few pages, so its timings are somewhat optimistic for every candidate alike.\n- **DSA indexer logits reserve** (`4cbddcdc`): the indexer scores query rows against the whole prefix into an fp32 logits chunk outside every pool and graph, capped by `mqa_logits_static_budget_bytes`. The worst-shape replay runs a short context and never reaches that cap, so after post-capture sizing a long prefix allocated up to the cap out of the fixed margin and OOMed (Kimi-K3.1-Pro + DFlash: a 2.02 GiB `fp8_mqa_logits` chunk during serving). For models with an `Indexer` module, the resize now subtracts that cap from the KV budget. Unit test in `test_post_capture_headroom.py`.\n\n## Accuracy and memory results\n\n**GLM-5-FP8 (GlmMoeDsa, DSA), TP4, one GB300 node, `--chunked-prefill-size 8192`** (main `2c7af486` tree + this PR; python radix backend because the image's Rust radix extension did not match the tree):\n\n| | KV tokens | Headroom | Serving | Min free while serving |\n| --- | --- | --- | --- | --- |\n| Post-capture sizing (`SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=1`) | 1,721,408 | 2.38 GB (0.38 measured + 2 fixed) + 0.39 GB DSA indexer reserve | gsm8k 0.950; 32K/2K x400, 32K x200, 128K x50 all completed | 2.99 GB |\n| Default fraction (0.944), this PR | 1,615,232 | - | OOM at startup (572 MiB allocation, 0.5 GB free) | - |\n| Default fraction (0.944), `main` | 1,615,232 | - | Same OOM | - |\n\nThe default-fraction OOM is the same on `main`, so it is not caused by this PR: with chunked prefill 8192 the default formula keeps 12 GB of activation headroom on GLM-5, which does not cover the DSA indexer and other startup allocations. With the default chunked prefill 16384 both trees resolve the same fraction (0.901) and KV size.\n\n\nNo `--mem-fraction-static`, no `--max-running-requests`, post-capture sizing on, PRs 1 and 3 applied (MLA needs PR 3/6 to pass the coverage check at the default chunked prefill size 16384). KV-saturating load: random 32K input / 2K output, range ratio 0.8, 400 requests. GSM8K: 200 questions.\n\n**Kimi-K3.1-Pro, 8x B300, TP8, aggregated AgentX B300 server arguments** (DFlash draft, fp8 KV, chunked prefill 16384, `max_running_requests` and decode graph `max_bs` 64, concurrency 128; post-capture runs add `--cuda-graph-backend-prefill breakable`, see PR 4/6). Base `0361759a`, final PRs 1-3:\n\n| Code / allocator | KV tokens | KV-saturating run | GSM8K | Min free during serving |\n| --- | --- | --- | --- | --- |\n| main, recipe `--mem-fraction-static 0.85` | 696,384 | 400/400, no OOM | 0.995 | 21.49 GB |\n| PRs 1-3 without the indexer logits reserve | 1,505,664 | **OOM** in the indexer (2.02 GiB logits chunk) | 0.990 | - |\n| PRs 1-3, `expandable_segments:False` (recipe default) | 1,265,856 (1.82x) | 400/400, no OOM | 0.990 | 0.02 GB (allocator cache, see below) |\n| PRs 1-3, `expandable_segments:True` | 1,262,720 (1.81x) | 400/400, no OOM | 0.990 | 3.42 GB |\n\nWith expandable segments off, the minimum free memory is not a useful margin: torch reserved grew by 6.6 GB while allocated grew by 0.004 GB, i.e. the caching allocator kept freed extend blocks cached until free memory ran out. The real per-step peak was 2.43 GB (target extend, including 2.08 GB of indexer logits). PR 1/6 logs an info line recommending `expandable_segments:True` in this case.\n\nKimi-K3.1-Pro without speculative decoding (8x B300, TP8, explicit breakable prefill graphs): 2,169,536 KV tokens vs 799,104 default (2.7x), KV-saturating 400/400 with no OOM, GSM8K 0.990 (default 0.990).\n\n**GLM-5.3 FP8 and DeepSeek-V3, 4x B300, TP4** (measured on an earlier main, `e96e9675`):\n\n| Model | Code | KV tokens | Load | GSM8K |\n| --- | --- | --- | --- | --- |\n| GLM-5.3 FP8 (MLA + DSA) | default | 1,408,000 | 8K/1K 600/600, no OOM | 0.925 |\n| GLM-5.3 FP8 | PRs 1-3 | 1,638,720 (+16.4%) | long-context 20/20, KV-saturating 400/400 (1,656,576 tokens), no OOM | 0.905 / 0.920 |\n| DeepSeek-V3 (plain MLA), `--cuda-graph-backend-prefill breakable` | default | 1,226,432 | 4K/512 200/200 | 0.960 |\n| DeepSeek-V3, same flag | PRs 1-3 | 1,435,456 (+17.0%) | 4K/512 200/200, cold autotune cache | 0.970 |\n\n## Checklist\n\n- [x] Format code with pre-commit; CPU unit tests pass (headroom, canary headroom, hybrid pool forward, pool configurator, server args).\n- [ ] Unit tests: MLA/DSA pool `finalize_backing` sizes (`size`, `index_buf_size`, backed bytes); unsupported layouts raise; the backed-prefix autotune view.\n- [ ] DeepSeek-V3 KV-saturating run on the post-capture path.\n- [ ] The DSA indexer logits budget still follows `mem_fraction_static` (`mqa_logits_utils.py`), so at a post-capture fraction near 0.99 it shrinks and very long prefills take more chunks. Decouple it from the fraction before enabling post-capture sizing by default for DSA models.\n- [ ] GSM8K on GLM-5.3: 0.905-0.920 vs 0.925 default; rerun or compare logprobs to rule out a regression.\n- [ ] Autotune with the full KV range (temporarily back more pages during autotune, then unmap), so timings match real pages.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n<!-- pr-states:start -->\n---\n### CI States\n\nLatest PR Test (Base): <!-- slot:pr-test:start -->⊘ **Skipped** -- a maintainer comments `/tag-and-rerun-ci` to run CI tests.<!-- slot:pr-test:end -->\nLatest PR Test (Extra): <!-- slot:pr-test-extra:start -->⊘ **Skipped** -- a maintainer comments `/tag-and-rerun-ci` to run CI tests.<!-- slot:pr-test-extra:end -->\nLatest PR Test (AMD ROCm 10): <!-- slot:pr-test-amd:start -->⊘ **Skipped** -- a maintainer comments `/tag-and-rerun-ci` to run CI tests.<!-- slot:pr-test-amd:end -->\n\n> [!TIP]\n> Base CI only covers the core cases, and its workload may not exercise your change. Use `/rerun-test` to run the tests your change touches, or copy this prompt for an agent:\n>\n> ```text\n> Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md\n> ```\n<!-- pr-states:end -->\n\n",
+    "author": "Oasis-Git",
+    "url": "https://github.com/sgl-project/sglang/pull/55303",
+    "labels": [
+     "memory-pool"
+    ],
+    "files": [
+     "python/sglang/srt/arg_groups/overrides.py",
+     "python/sglang/srt/mem_cache/index_key_cache.py",
+     "python/sglang/srt/mem_cache/kv_cache_configurator.py",
+     "python/sglang/srt/mem_cache/memory_pool.py",
+     "python/sglang/srt/model_executor/model_runner_components/kv_pool_runtime.py",
+     "python/sglang/srt/model_executor/runner/flashinfer_autotune.py",
+     "test/registered/unit/configs/test_model_config_shapes.py",
+     "test/registered/unit/mem_cache/test_hisparse_index_k_elision.py",
+     "test/registered/unit/mem_cache/test_hybrid_linear_post_capture_forward.py",
+     "test/registered/unit/mem_cache/test_mem_pool_host.py",
+     "test/registered/unit/mem_cache/test_mla_post_capture_layout.py",
+     "test/registered/unit/model_executor/test_kv_canary_headroom.py",
+     "test/registered/unit/model_executor/test_post_capture_headroom.py"
+    ],
+    "files_truncated": false,
+    "additions": 355,
+    "deletions": 43,
+    "merged_at": "2026-12-13T05:46:32Z"
+   },
+   "score": {
+    "kind": "addition",
+    "one_liner": "Add post-capture KV sizing for MLA/DSA pools, reserving VMM and fixing OOM and autotune crashes.",
+    "impact": 4,
+    "impact_why": "Prevents OOM and illegal memory access on MLA/DSA models, enabling larger KV cache.",
+    "reach": 3,
+    "reach_why": "Affects MLA/DSA users like GLM and Kimi, but behind an opt-in flag.",
+    "lesson": 4,
+    "lesson_why": "Post-capture sizing and indexer reserve budgeting are transferable techniques.",
+    "silent_wrong_output": false
+   },
+   "total": 3.7,
+   "related": [],
+   "research": {
+    "headline": "MLA/DSA pools gain post-capture sizing, up to 2.7x KV tokens",
+    "why_it_matters": "MLA and DSA models kept fraction-based sizing, about 1.1 GB from OOM on GLM-5.3. They now get 16–82% more KV tokens. Without the new indexer logits reserve, the larger pool OOMs in the DSA indexer.",
+    "lesson": "Count every allocation outside the pools you resize. Sizing KV from measured free memory exposed an uncounted 2.02 GiB DSA indexer logits chunk; scratch that grows with context length needs an explicit reserve.",
+    "what_changed": {
+     "text": "MLATokenToKVPool and DSATokenToKVPool now reserve virtual address space only and map physical pages after graph capture; the gate no longer excludes MLA models without unified memory. The resize also subtracts the DSA indexer logits cap, mqa_logits_static_budget_bytes, for models with an Indexer module.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/55303",
+     "quote": "Each store dtype gets a `KvVmmBufferOwner` that reserves virtual address space only; `finalize_backing` maps physical pages for the final token count after capture."
+    },
+    "who_is_affected": {
+     "text": "MLA and DSA models without unified memory (DeepSeek-V3, GLM-5, Kimi-K3.1, Mistral-Large-4), including hybrid linear attention children. HiSparse, DSA layer-split, fp4 KV, PageInterleave and vendor pool classes still raise under post-capture sizing instead of falling back.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/55303",
+     "quote": "`post_capture_kv_sizing_planned` returns False for every MLA model without unified memory, because `MLATokenToKVPool`, `DSATokenToKVPool` and `IndexKeyCache` allocate eagerly with `torch.zeros`."
+    },
+    "surfaced": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "reporting_issue": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "root_cause": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "fix": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "regression_test": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": "Per store dtype a KvVmmBufferOwner reserves the virtual range; finalize_backing maps pages for the final token count after capture, and IndexKeyCache uses per-page VMM backing. Before finalization a FlashInfer autotune dummy run sees only a backed prefix (backed_prefix_view, decode max_bs x page_size slots), because a cold read of the whole range hit an illegal memory access.",
+     "source_url": "https://github.com/sgl-project/sglang/issues/30157",
+     "quote": "Reserve the KV pool as **virtual memory only** (CUDA VMM arena; tensors get stable pointers, ~0 bytes physical)."
+    },
+    "benchmarks": {
+     "text": "Kimi-K3.1-Pro 8x B300 TP8 with DFlash: 1,265,856 KV tokens versus 696,384 (1.82x), 400/400 served, GSM8K 0.990; without speculative decoding 2,169,536 versus 799,104 (2.7x). GLM-5.3 FP8 TP4: 1,638,720 versus 1,408,000 (+16.4%). DeepSeek-V3 TP4: 1,435,456 versus 1,226,432 (+17.0%).",
+     "source_url": "https://github.com/sgl-project/sglang/pull/55303",
+     "quote": "PRs 1-3 without the indexer logits reserve | 1,505,664 | **OOM** in the indexer (2.02 GiB logits chunk) | 0.990"
+    },
+    "tradeoffs": {
+     "text": "Autotune sees few pages, so candidate timings are optimistic. The indexer logits budget still follows mem_fraction_static, so near-fraction 0.99 long prefills take more chunks. GLM-5.3 GSM8K measured 0.905–0.920 versus 0.925 default, not yet resolved. MLA needs PR 3/6 to pass the coverage check at default chunked prefill 16384.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/55303",
+     "quote": "Trade-off: autotune sees few pages, so its timings are somewhat optimistic for every candidate alike."
+    },
+    "how_to_enable": {
+     "text": "Opt-in via SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=1 on top of PR #55301 (stack PR 2/6). PR 4/6 later turns it on by default where validated. Under decode context parallelism the DSA index buffer sizing is fixed only in PR 5/6.",
+     "source_url": "https://github.com/sgl-project/sglang/pull/55303",
+     "quote": "Post-capture sizing (`SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=1`)"
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 7,
+   "pr": {
+    "repo": "ggml-org/llama.cpp",
+    "number": 33797,
+    "title": "sycl : fix GROUP_NORM for batched inputs",
+    "body": "## Overview\n\nRun SYCL `GROUP_NORM` independently for each batch element. The old kernel only wrote the first element, leaving the rest of the output uninitialized.\n\n## Additional information\n\nRelated report: [stable-diffusion.cpp #2510](https://github.com/leejet/stable-diffusion.cpp/issues/2510).\n\n## Requirements\n\n<!-- IMPORTANT: Please do NOT delete this section, otherwise your PR may be rejected -->\n\n- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)\n- AI usage disclosure: YES. AI helped port the fix, add regression tests.\n",
+    "author": "leejet",
+    "url": "https://github.com/ggml-org/llama.cpp/pull/33797",
+    "labels": [
+     "testing",
+     "ggml",
+     "SYCL"
+    ],
+    "files": [
+     "ggml/src/ggml-sycl/ggml-sycl.cpp",
+     "ggml/src/ggml-sycl/norm.cpp",
+     "tests/test-backend-ops.cpp"
+    ],
+    "files_truncated": false,
+    "additions": 46,
+    "deletions": 36,
+    "merged_at": "2026-12-13T23:54:57Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix SYCL GROUP_NORM to process each batch element, preventing uninitialized output for batched inputs.",
+    "impact": 4,
+    "impact_why": "Silent wrong outputs for batched inputs on SYCL; severe but limited to batch size >1.",
+    "reach": 3,
+    "reach_why": "SYCL backend on Intel GPUs; batched normalization common in diffusion and some inference.",
+    "lesson": 3,
+    "lesson_why": "Kernels must explicitly handle batch dimension; common pitfall across frameworks.",
+    "silent_wrong_output": true
+   },
+   "total": 3.4,
+   "related": [],
+   "research": {
+    "headline": "SYCL group norm ignored the batch dimension, yielding white images in batched CFG",
+    "why_it_matters": "Any SYCL GROUP_NORM with ne[3] > 1 left all batch items after the first unwritten. On Intel Arc, Stable Diffusion batched classifier-free guidance produced pure white images; test-backend-ops also failed on the existing [3,1,1,65537] case.",
+    "lesson": "A per-sample normalization kernel must launch over (batch, groups) and offset pointers by batch index. Backends copied from CUDA drop ne[3] silently, so include a batched shape in every backend's norm test.",
+    "what_changed": {
+     "text": "The kernel now launches range (1, batch_size, num_groups), offsets x and dst by get_group(1) * sample_size, clamps partial groups with min(group_size, sample_size - group_start), and divides by count instead of group_size.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33797/files",
+     "quote": "const int64_t offset = item_ct1.get_group(1) * sample_size + group_start;"
+    },
+    "who_is_affected": {
+     "text": "All SYCL builds running GROUP_NORM on tensors with ne[3] > 1, notably stable-diffusion.cpp batched CFG on Intel Arc Pro B70 (Battlemage). Non-contiguous or non-f32 GROUP_NORM now returns false from supports_op and falls back.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33797/files",
+     "quote": "ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);"
+    },
+    "surfaced": {
+     "text": "A user on an Intel Arc Pro B70 saw pure white images with default batched CFG on SD 1.5; CPU, cfg_scale=1 and batched CFG off were all correct. Separately, llama.cpp issue #33633 showed the existing [3,1,1,65537] test failing on SYCL.",
+     "source_url": "https://github.com/leejet/stable-diffusion.cpp/issues/2510",
+     "quote": "with the default --batched-cfg on, every image at cfg-scale 7 is pure white (mean 255, stddev 0)."
+    },
+    "reporting_issue": {
+     "text": "Reported as stable-diffusion.cpp #2510 (linked from the PR) and independently as llama.cpp #33633, which cited the CUDA kernel launching num_groups * ne[3] groups as the correct reference.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/issues/33633",
+     "quote": "[GROUP_NORM] ERR = 3.998239220 > 0.000000100  GROUP_NORM(type=f32,ne=[3,1,1,65537],num_groups=1,eps=0.000001): FAIL"
+    },
+    "root_cause": {
+     "text": "The SYCL launch grid had only num_groups groups spanning ne0*ne1*ne2 elements, so ne[3] was never read. The cross-warp reduction also divided nwarps by WARP_SIZE, which is zero unless the block has at least 1024 threads.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33797",
+     "quote": "The old kernel only wrote the first element, leaving the rest of the output uninitialized."
+    },
+    "fix": {
+     "text": "group_norm_f32_sycl takes group_size, sample_size and batch_size as int64_t and launches range<3>(1, batch_size, num_groups). The reduction loops over s_sum[i] for i < nwarps, a local-space barrier precedes scratch reuse for variance, and work_group_size is rounded down to a multiple of WARP_SIZE instead of asserted.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33797/files",
+     "quote": "All subgroups must finish reading the mean before reusing the scratch space for variance."
+    },
+    "regression_test": {
+     "text": "Two batched shapes were added to test-backend-ops eval cases: [8, 8, 64, 2] and [16, 16, 320, 2]. A reviewer confirmed all related unit test cases pass on Arc A770.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/33797/files",
+     "quote": "test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {16, 16, 320, 2}));"
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "medium",
+   "reverted_by": null
+  },
+  {
+   "rank": 8,
+   "pr": {
+    "repo": "kvcache-ai/Mooncake",
+    "number": 6365,
+    "title": "[Perf][PG] Release Work handle keep_alive tensors in stream order and fix cross-stream UAF",
+    "body": "## Description\n\n`MooncakeWorkCuda` currently keeps temporary/input tensors alive in `keep_alive_` until `~MooncakeWorkCuda()` retires them via `MooncakeWorkTracker`, and never calls `record_stream()` inside `wait()`. This leads to two issues:\n\n1. Buffers stay pinned in HBM until the `Work` handle is destroyed and evicted, doubling peak HBM on large single collectives and stacking up to `K`x across pipelined async ops.\n2. When `wait()` runs on another CUDA stream, dropping the tensor without `record_stream()` allows PyTorch's caching allocator to reuse the buffer while the consumer stream is still reading it.\n\n`MooncakeWorkCpu` and `MooncakeP2PWork` have the same retention issue after `wait()` or `isCompleted()` has already observed completion.\n\nChanges:\n\n- In `MooncakeWorkCuda::wait()`, when not capturing, call `record_stream(current_stream)` on each valid GPU tensor in `keep_alive_` after `event_->block(current_stream)` and clear `keep_alive_` immediately.\n- In `~MooncakeWorkCuda()`, skip `tracker_->retire()` when `keep_alive_` is already empty, no capture is active, and `event_->query()` succeeds (falling back on exception or capture).\n- In `MooncakeWorkCpu` and `MooncakeP2PWork`, clear `keep_alive_` and `post_completion_` inside `wait()` / `isCompleted()` once completion is observed (skipping release on timeout).\n\nBenchmark results (NVIDIA H100 80GB HBM3 / SM90 & NVIDIA L4 / SM89):\n- Peak HBM on 1-2 GiB `all_reduce`, `all_gather_into_tensor`, and P2P `send/recv`: -50% (`live_after_del`: 1-2 GiB -> 0 GiB on both H100 and L4).\n- Pipelined `K=8` async ops on H100: `all_reduce` (64 MiB/op, 1-rank `new`) 512 -> 64 MiB (-87.5%); `all_gather_into_tensor` (32 MiB shard/rank, 2-rank `legacy` & `new`) 192 -> 96 MiB (-50%).\n- Cross-stream HBM reuse race (10 trials): 10/10 corrupted (-999.0) -> 0/10 corrupted (H100 1-rank `new` & L4 2-rank); CUDA Graph capture/replay (12 replays) and in-graph destruction of external `Work` handles pass cleanly (H100 1-rank, L4 2-rank).\n- CPU/P2P work handle lifecycle (200k ops, H100 host): `MooncakeWorkCpu` 0.234 -> 0.126 us/op (-46.3%, 1.86x), `MooncakeP2PWork` 0.245 -> 0.126 us/op (-48.6%, 1.95x).\n\n## Suggested Merge Priority\n\n- [ ] P0 — Urgent: Critical security vulnerability, data loss/corruption, or widespread production outage requiring immediate action\n- [ ] P1 — High: Significant correctness or stability issue in existing functionality, or a regression blocking users without a practical workaround\n- [x] P2 — Normal: Routine bug fix, validated performance/compatibility improvement, or new feature for a confirmed use case\n- [ ] P3 — Low: Experimental feature, optional enhancement, refactoring, or cleanup with no urgent user impact\n\n## Module\n\n- [ ] Transfer Engine (`mooncake-transfer-engine`)\n- [ ] Mooncake Store (`mooncake-store`)\n- [ ] Mooncake Conductor (`mooncake-conductor`)\n- [ ] Reshard (`mooncake-reshard`)\n- [ ] Mooncake EP (`mooncake-ep`)\n- [x] Mooncake PG (`mooncake-pg`)\n- [ ] Integration (`mooncake-integration`)\n- [ ] P2P Store (`mooncake-p2p-store`)\n- [ ] Python Wheel (`mooncake-wheel`)\n- [ ] Common (`mooncake-common`)\n- [ ] Mooncake RL (`mooncake-rl`)\n- [ ] CI/CD\n- [ ] Docs\n- [ ] Other\n\n## Type of Change\n\n- [x] Bug fix\n- [ ] New feature\n- [ ] Refactor\n- [ ] Breaking change\n- [ ] Documentation update\n- [x] Performance improvement\n- [ ] Other\n\n## How Has This Been Tested?\n\n```bash\npython -m unittest discover -s mooncake-pg/tests -k CPU -v\npython -m unittest mooncake-pg/tests/test_pg_collectives.py -k test_cuda_work_release_and_cross_stream_reuse -v\npython -m unittest mooncake-pg/tests/test_pg_p2p.py -k test_p2p_work_timeout_and_post_release_queries -v\n```\n\n- [x] Unit tests pass (added CPU work-handle regression tests verified on rebased branch; CUDA/P2P work-handle release, cross-stream UAF, and Graph suites verified on H100 & L4)\n- [ ] Integration tests pass (if applicable)\n- [x] Manual testing done (H100 SM90 + L4 SM89 HBM, cross-stream reuse, CUDA Graph, and C++ lifecycle benchmarks above)\n\n## Checklist\n\n- [x] Every commit I contribute includes my `Signed-off-by` trailer certifying the [DCO](https://github.com/kvcache-ai/Mooncake/blob/main/DCO)\n- [x] I have performed a self-review of my own code\n- [x] I have formatted my code using `./scripts/code_format.sh`\n- [x] I have run pre-commit on the files changed in this PR and all hooks pass\n- [ ] I have updated the documentation (if applicable)\n- [x] I have added tests to prove my changes are effective\n- [ ] For changes >500 LOC: I have filed an RFC issue\n\n## AI Assistance Disclosure\n\n- [ ] No AI tools were used\n- [x] AI tools were used (specify below)\n\nUsed coding assistants to draft regression tests and cross-check CUDA stream/capture edge cases; all changes and benchmarks were verified manually.\n",
+    "author": "sam0532",
+    "url": "https://github.com/kvcache-ai/Mooncake/pull/6365",
+    "labels": [
+     "PyTorch Backend",
+     "size/M"
+    ],
+    "files": [
+     "mooncake-pg/tests/test_pg_collectives.py",
+     "mooncake-pg/tests/test_pg_p2p.py",
+     "mooncake-pg/torch/include/work_handles.h",
+     "mooncake-pg/torch/src/work_handles.cpp"
+    ],
+    "files_truncated": false,
+    "additions": 266,
+    "deletions": 19,
+    "merged_at": "2026-12-13T06:27:57Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fix CUDA work handle tensor release to record streams, preventing cross-stream use-after-free and halving peak HBM.",
+    "impact": 4,
+    "impact_why": "Fixes silent data corruption and up to 87.5% HBM reduction for Mooncake PG async ops, but only affects that backend.",
+    "reach": 2,
+    "reach_why": "Touches Mooncake PG users only; niche vs NCCL or stock PyTorch distributed.",
+    "lesson": 4,
+    "lesson_why": "Teaches stream-ordered tensor release and record_stream to avoid UAF in async CUDA work handles.",
+    "silent_wrong_output": true
+   },
+   "total": 3.4,
+   "related": [],
+   "research": {
+    "headline": "Work handles held buffers to destruction, doubling peak HBM and risking cross-stream corruption",
+    "why_it_matters": "Async CUDA work handles pinned input/temp buffers until handle destruction, doubling peak HBM on large collectives and stacking Kx in pipelines; wait() on another stream let the allocator reuse buffers mid-read (10/10 corruption).",
+    "lesson": "Release work-handle tensors at wait() time, but call record_stream on the consumer stream first, skip during graph capture, and guard the release state with a mutex since pybind wait() drops the GIL.",
+    "what_changed": {
+     "text": "MooncakeWorkCuda::wait() now calls record_stream on each valid keep_alive_ tensor after event_->block and clears it immediately (not during capture); the destructor skips tracker retire when released, no capture is active, and event_->query() succeeds. CPU/P2P handles clear state in wait()/isCompleted(), with mutex and atomic released_ flags for thread safety.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6365/files",
+     "quote": "tensor.record_stream(unwrapped_stream);"
+    },
+    "who_is_affected": {
+     "text": "Users of Mooncake PG async work handles on CUDA (and MUSA): MooncakeWorkCuda/MooncakeBarrierWorkCuda for the UAF and HBM retention, plus MooncakeWorkCpu and MooncakeP2PWork for post-completion retention.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6365",
+     "quote": "`MooncakeWorkCpu` and `MooncakeP2PWork` have the same retention issue after `wait()` or `isCompleted()` has already observed completion."
+    },
+    "surfaced": {
+     "text": "The author's cross-stream repro filled a freed buffer with -999.0 on another stream; 10/10 trials corrupted on H100 (1-rank) and L4 (2-rank) before the fix, 0/10 after. HBM benchmarks showed doubled peak and Kx stacking in pipelined ops.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6365",
+     "quote": "Cross-stream HBM reuse race (10 trials): 10/10 corrupted (-999.0) -> 0/10 corrupted"
+    },
+    "reporting_issue": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "root_cause": {
+     "text": "keep_alive_ tensors were retired only in ~MooncakeWorkCuda via MooncakeWorkTracker, and wait() only blocked the current stream on the event without record_stream, so PyTorch's caching allocator could reuse buffers still read by the consumer stream.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6365",
+     "quote": "When `wait()` runs on another CUDA stream, dropping the tensor without `record_stream()` allows PyTorch's caching allocator to reuse the buffer while the consumer stream is still reading it."
+    },
+    "fix": {
+     "text": "Peak HBM on 1-2 GiB collectives dropped 50% (live_after_del 1-2 GiB to 0 on H100 and L4); pipelined K=8 all_reduce went 512 to 64 MiB. Reviewer-driven hardening: c10::StreamGuard for capture checks, and per-work mutex plus acquire/release atomics since pybind wait() releases the GIL.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6365",
+     "quote": "Pipelined `K=8` async ops on H100: `all_reduce` (64 MiB/op, 1-rank `new`) 512 -> 64 MiB (-87.5%)"
+    },
+    "regression_test": {
+     "text": "Added test_cuda_work_release_and_cross_stream_reuse, test_cpu_work_post_release_queries, and test_p2p_work_timeout_and_post_release_queries, including 4-thread concurrent wait()/is_completed() polling; verified on H100 and L4 including CUDA Graph capture/replay.",
+     "source_url": "https://github.com/kvcache-ai/Mooncake/pull/6365/files",
+     "quote": "def test_cuda_work_release_and_cross_stream_reuse(self) -> None:"
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "medium",
+   "reverted_by": null
+  },
+  {
+   "rank": 9,
+   "pr": {
+    "repo": "vllm-project/vllm",
+    "number": 71547,
+    "title": "[Bugfix][EC] Count load completion reports from every Ray rank",
+    "body": "### Motivation\n\n`RayExecutorV2` inherits `MultiprocExecutor` and uses the same EC output aggregation, so it emits one load-completion report per `tp * pcp` rank. `ECCPUScheduler` only multiplied the report count for `\"mp\"` and expected a single report for every other backend. With Ray and TP/PCP > 1, the first rank to report unpinned the CPU blocks while the remaining ranks could still be copying from them.\n\n### Modifications\n\n- Count `tp * pcp` reports for `\"ray\"` as well as `\"mp\"`.\n- Add a scheduler regression test with a Ray backend and TP=2 that requires both reports before the pin is released.\n\n### Result\n\n- New test fails on the base commit (`assert True is False`).\n- `24 passed` in `tests/v1/ec_connector/unit/cpu/scheduler/test_scheduler.py`.\n- Adjacent connector, shared-region, and embedding-cache suites pass.\n\nVerification is CPU-only unit testing. A multi-node Ray/NPU E2E run was not possible on the available temporary image.",
+    "author": "Mike-AI-Agent",
+    "url": "https://github.com/vllm-project/vllm/pull/71547",
+    "labels": [
+     "bug",
+     "ready",
+     "ray",
+     "cpu"
+    ],
+    "files": [
+     "tests/v1/ec_connector/unit/cpu/scheduler/test_scheduler.py",
+     "vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/__init__.py"
+    ],
+    "files_truncated": false,
+    "additions": 42,
+    "deletions": 7,
+    "merged_at": "2026-12-13T02:46:49Z"
+   },
+   "score": {
+    "kind": "bug",
+    "one_liner": "Fixed Ray backend load-completion counting in EC CPU scheduler to prevent premature unpinning.",
+    "impact": 4,
+    "impact_why": "First rank unpins blocks while others still copying, causing silent data corruption.",
+    "reach": 4,
+    "reach_why": "Ray with TP/PCP >1 is common in distributed inference.",
+    "lesson": 2,
+    "lesson_why": "Completion reports must be counted per rank, not assumed singular.",
+    "silent_wrong_output": true
+   },
+   "total": 3.4,
+   "related": [],
+   "research": {
+    "headline": "Ray TP/PCP>1 released CPU block pins on the first rank's load report",
+    "why_it_matters": "With the Ray executor backend and TP or PCP above 1, the EC CPU scheduler unpinned blocks after the first rank reported, while other ranks were still copying from them.",
+    "lesson": "When the expected count of completion reports depends on the executor backend, enumerate every executor that aggregates per-rank reports, including subclasses, and test each one.",
+    "what_changed": {
+     "text": "`ECCPUScheduler` now sets `_expected_load_reports` to `tp * pcp` when `distributed_executor_backend` is \"ray\" as well as \"mp\", instead of expecting a single report from Ray. A regression test with a Ray backend and TP=2 was added.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547",
+     "quote": "Count `tp * pcp` reports for `\"ray\"` as well as `\"mp\"`."
+    },
+    "who_is_affected": {
+     "text": "Deployments using the Ray executor backend with tensor parallel or prefill context parallel size above 1 on the EC CPU connector. The \"mp\" backend and all other backends, including Ray at TP=PCP=1, were unaffected.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547",
+     "quote": "With Ray and TP/PCP > 1, the first rank to report unpinned the CPU blocks while the remaining ranks could still be copying from them."
+    },
+    "surfaced": {
+     "text": "The PR motivation describes the race directly; no user-reported symptom or linked issue is given. The new Ray TP=2 test fails on the base commit.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547",
+     "quote": "New test fails on the base commit (`assert True is False`)."
+    },
+    "reporting_issue": {
+     "text": "No issue is linked from the PR, and the only PR discussion is a reviewer's approval and a `/ci run` request.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547",
+     "quote": "LGTM. Thanks for the fix."
+    },
+    "root_cause": {
+     "text": "`RayExecutorV2` inherits `MultiprocExecutor` and emits one load-completion report per `tp * pcp` rank, but the scheduler only multiplied the expected report count for the \"mp\" backend.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547",
+     "quote": "`ECCPUScheduler` only multiplied the report count for `\"mp\"` and expected a single report for every other backend."
+    },
+    "fix": {
+     "text": "The backend check in `vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/__init__.py` was widened from an exact `== \"mp\"` test to a tuple membership test covering both aggregating executors.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547/files",
+     "quote": "if pc.distributed_executor_backend in (\"mp\", \"ray\")"
+    },
+    "regression_test": {
+     "text": "`test_ray_load_needs_every_participant_before_unpin` in `tests/v1/ec_connector/unit/cpu/scheduler/test_scheduler.py` builds a Ray scheduler with TP=2 and asserts the pin and pending push work survive the first report and clear after the second.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547",
+     "quote": "Add a scheduler regression test with a Ray backend and TP=2 that requires both reports before the pin is released."
+    },
+    "affected_versions": {
+     "text": "Versions after PR #49994 introduced the per-reporter counting, up to the commit before this fix; verification was CPU-only unit testing, with no multi-node Ray/NPU end-to-end run.",
+     "source_url": "https://github.com/vllm-project/vllm/pull/71547",
+     "quote": "Verification is CPU-only unit testing. A multi-node Ray/NPU E2E run was not possible on the available temporary image."
+    },
+    "idea": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "benchmarks": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "tradeoffs": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "how_to_enable": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  },
+  {
+   "rank": 10,
+   "pr": {
+    "repo": "ggml-org/llama.cpp",
+    "number": 34581,
+    "title": "CUDA : specialize mm_ids_helper for n_expert_used == 1",
+    "body": "## Overview\n\nAdd `case 1` to the `n_expert_used` switch in `ggml_cuda_launch_mm_ids_helper`, so single-expert `MUL_MAT_ID` uses `mm_ids_helper<1>` instead of the generic fallback. On an RTX 5070 Ti, Granite-Switch 4.1 8B Q4_K_S prompt processing went from 4062 to 4782 t/s at d=0 and from 3656 to 4233 t/s at d=4096, with bit-identical logits.\n\n#27978 made the fast path work for any expert count up to the warp size, so a new count only needs a case in the switch, but 1 was never added:\n\nhttps://github.com/ggml-org/llama.cpp/blob/bc0ef001bc13992e14fa829143eb4bc6cad8d6fd/ggml/src/ggml-cuda/mmid.cu#L299-L304\n\nWith one expert per token the generic path walks one token per iteration and only one lane of the warp reads an id, while `mm_ids_helper<1>` gives each lane its own token. In nsys on Granite-Switch pp512 (726 calls), `mm_ids_helper` drops from 39.74 ms (16.5% of GPU kernel time, 54.7 us per call) to 2.33 ms (1.1%, 3.2 us per call).\n\nMMQ calls the same helper, so quantized top-1 MoE prefill such as Llama 4 should take this path too. I could not run a Llama 4 model on my GPU. For MMQ I profiled a test-backend-ops Q4_K case (`n_mats=8, n_used=1, m=512, n=129, k=256`) instead, where the helper drops from 26.9 us to 1.5 us.\n\n## Additional information\n\nTested only on an RTX 5070 Ti (SM120, CUDA 13.3); HIP and MUSA were not built. Models tested: Granite-Switch 4.1 8B Q4_K_S only. The quantized MMQ path was checked with test-backend-ops, not with a model. I added six single-expert prefill cases (`F32`, `BF16`, `Q4_K`, `Q8_0`, `Q4_0`, and skip-all) to `test-backend-ops` so both the MMF and MMQ paths are covered, with skipped slots.\n\n<details>\n<summary>Benchmarks (RTX 5070 Ti, CUDA, granite-switch-4.1-8b-Q4_K_S, base 3118aeab4)</summary>\n\nBoth builds: `cmake -B build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a-real -DCMAKE_BUILD_TYPE=Release`. `mmid.cu` and the `MUL_MAT_ID` call paths in `mmf.cu` and `mmq.cu` are unchanged on bc0ef001b, the base of this PR.\n\n6-round alternating A/B (`llama-bench -m granite-switch-4.1-8b-Q4_K_S.gguf -ngl 99 -fa 1 -p 512 -n 128 -d 0,4096 -r 3`):\n\n| Test | Master (t/s) | Patch (t/s) | Delta of means | Per-round delta (%) |\n|---|---:|---:|---:|---|\n| pp512 | 4062.22 | 4781.87 | +17.72% | +18.01, +17.58, +18.42, +17.29, +17.46, +17.54 |\n| pp512 @ d4096 | 3655.74 | 4233.37 | +15.80% | +17.09, +16.22, +15.62, +14.17, +15.70, +16.02 |\n| tg128 | 70.28 | 70.59 | +0.43% | +1.51, +0.16, +0.20, +0.21, +0.38, +0.16 |\n| tg128 @ d4096 | 66.04 | 66.29 | +0.38% | +1.36, +0.21, +0.03, +0.27, +0.30, +0.09 |\n\nRound 1 ran right after the builds (GPU at 42 C, CPU load 7.4). Its tg128 deltas are the outliers; in rounds 2 to 6 tg128 moves by +0.03% to +0.38%.\n\nRound 6 output:\n\n```text\n# master (3118aeab4)\n| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |\n| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |           pp512 |       4076.51 ± 3.37 |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |           tg128 |         70.48 ± 0.14 |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |   pp512 @ d4096 |      3658.88 ± 26.69 |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |   tg128 @ d4096 |         66.24 ± 0.09 |\n\n# patch\n| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |\n| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |           pp512 |       4791.62 ± 5.17 |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |           tg128 |         70.59 ± 0.11 |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |   pp512 @ d4096 |       4245.01 ± 4.95 |\n| graniteswitch 8B Q4_K - Small  |   5.64 GiB |     8.97 B | CUDA       |  99 |   1 |   tg128 @ d4096 |         66.30 ± 0.20 |\n```\n\n3-round alternating `llama-batched-bench -m granite-switch-4.1-8b-Q4_K_S.gguf -ngl 99 -fa on -c 8192 -npp 256 -ntg 64 -npl 1,2,4,8`:\n\n| B | S_PP master (t/s) | S_PP patch (t/s) | S_PP delta | S_TG master (t/s) | S_TG patch (t/s) | S_TG delta |\n|---:|---:|---:|---:|---:|---:|---:|\n| 1 | 2178.67 | 2370.32 | +8.80% | 69.24 | 69.20 | -0.06% |\n| 2 | 3985.76 | 4700.18 | +17.92% | 133.60 | 133.88 | +0.21% |\n| 4 | 4082.78 | 4786.45 | +17.24% | 252.21 | 253.84 | +0.65% |\n| 8 | 4077.68 | 4795.40 | +17.60% | 467.29 | 476.48 | +1.97% |\n\n</details>\n\n<details>\n<summary>Verification (test-backend-ops, compute-sanitizer, active-adapter logits)</summary>\n\n```sh\ntest-backend-ops test -b CUDA0 -o MUL_MAT_ID\n# 1524/1524 tests passed\n\nGGML_CUDA_POOL_DEBUG=1 compute-sanitizer --tool memcheck --error-exitcode 1 test-backend-ops test -b CUDA0 -o MUL_MAT_ID -p \"type_a=(f32|bf16|q4_K|q8_0|q4_0),type_b=f32,n_mats=(4|16),n_used=1,b=0,m=(64|96),n=(512|600),\"\n# 6/6 tests passed, ERROR SUMMARY: 0 errors\n\nGGML_CUDA_POOL_DEBUG=1 compute-sanitizer --tool synccheck --error-exitcode 1 test-backend-ops test -b CUDA0 -o MUL_MAT_ID -p \"type_a=(f32|bf16|q4_K|q8_0|q4_0),type_b=f32,n_mats=(4|16),n_used=1,b=0,m=(64|96),n=(512|600),\"\n# 6/6 tests passed, ERROR SUMMARY: 0 errors\n```\n\nActive-adapter logit check on `granite-switch-4.1-8b-Q4_K_S.gguf` with a small libllama harness (`ub=512`, `n=512`, mixed slots 0/1/2 with `<|guardian-core|>` and `<|decision|>` activation tokens): bit-identical (`max_abs_logit = 0`, `mean_kld = 0`, `top1_match = 100.000%` over 512 x 100355 logits). As a sanity check that the adapters are active, the same input with every token on slot 0 differs by `max_abs_logit = 27.86` and `top1_match = 88.672%`.\n\n</details>\n\n## Requirements\n\n- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)\n- AI usage disclosure: YES. I set the direction and reviewed every changed line. I used Gemini to profile the model, write the patch and tests, and run the benchmarks. Claude reviewed the patch and measurements, re-ran the sanitizer checks, and edited this description.\n\n_Written with Gemini and Claude_\n",
+    "author": "wooseok-shin",
+    "url": "https://github.com/ggml-org/llama.cpp/pull/34581",
+    "labels": [
+     "testing",
+     "ggml",
+     "CUDA"
+    ],
+    "files": [
+     "ggml/src/ggml-cuda/mmid.cu",
+     "tests/test-backend-ops.cpp"
+    ],
+    "files_truncated": false,
+    "additions": 11,
+    "deletions": 0,
+    "merged_at": "2026-12-13T15:06:26Z"
+   },
+   "score": {
+    "kind": "performance",
+    "one_liner": "Adds CUDA specialization for single-expert MoE, cutting prompt-processing time by up to 18%.",
+    "impact": 4,
+    "impact_why": "Large speedup on common MoE models, but not a correctness fix.",
+    "reach": 4,
+    "reach_why": "Affects many CUDA deployments using top-1 expert selection.",
+    "lesson": 2,
+    "lesson_why": "Specializing kernel dispatch for common expert counts is a reusable optimization pattern.",
+    "silent_wrong_output": false
+   },
+   "total": 3.4,
+   "related": [],
+   "research": {
+    "headline": "Top-1 MoE CUDA prefill gains 16–18% after fast-path switch omission fixed",
+    "why_it_matters": "Models routing one expert per token (Granite-Switch, likely Llama 4) silently took the slow token-walk path in MUL_MAT_ID. The helper fell from 16.5% to 1.1% of GPU kernel time, with bit-identical logits.",
+    "lesson": "When a fast path is templated over a parameter, audit every live value for a dispatch case. A missing case fails silently to the slow path rather than erroring, and only profiling a real model exposes it.",
+    "what_changed": {
+     "text": "Adds `case 1` to the `n_expert_used` switch in `ggml_cuda_launch_mm_ids_helper`, so single-expert MUL_MAT_ID uses `mm_ids_helper<1>` instead of the generic fallback. Six single-expert prefill cases (F32, BF16, Q4_K, Q8_0, Q4_0, skip-all) were added to test-backend-ops, covering both MMF and MMQ with skipped slots.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/34581/files",
+     "quote": "launch_mm_ids_helper< 1>(ids, ids_src1, ids_dst, tile_spec,"
+    },
+    "who_is_affected": {
+     "text": "CUDA MUL_MAT_ID with n_expert_used == 1, i.e. top-1 MoE prefill such as Granite-Switch and Llama 4, on both the MMF and MMQ paths. HIP and MUSA were not built or tested; generation is unaffected.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/34581",
+     "quote": "MMQ calls the same helper, so quantized top-1 MoE prefill such as Llama 4 should take this path too."
+    },
+    "surfaced": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "reporting_issue": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "root_cause": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "fix": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "regression_test": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "affected_versions": {
+     "text": null,
+     "source_url": null,
+     "quote": null
+    },
+    "idea": {
+     "text": "#27978 made the fast mm_ids_helper path generic over any expert count up to warp size, but a switch case for 1 was never added. The generic path walks one token per iteration with only one lane reading an id; mm_ids_helper<1> gives each warp lane its own token.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/34581",
+     "quote": "With one expert per token the generic path walks one token per iteration and only one lane of the warp reads an id, while `mm_ids_helper<1>` gives each lane its own token."
+    },
+    "benchmarks": {
+     "text": "RTX 5070 Ti, Granite-Switch 4.1 8B Q4_K_S: pp512 4062 to 4782 t/s (+17.7%), pp512 at d=4096 3656 to 4233 t/s (+15.8%), tg128 +0.4%. In nsys over 726 pp512 calls the helper drops from 39.74 ms to 2.33 ms; a test-backend-ops Q4_K MMQ case drops from 26.9 us to 1.5 us.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/34581",
+     "quote": "On an RTX 5070 Ti, Granite-Switch 4.1 8B Q4_K_S prompt processing went from 4062 to 4782 t/s at d=0 and from 3656 to 4233 t/s at d=4096, with bit-identical logits."
+    },
+    "tradeoffs": {
+     "text": "None in correctness: logits are bit-identical and compute-sanitizer memcheck/synccheck pass. Coverage is narrow: one GPU, one model; the quantized MMQ path was checked only with test-backend-ops, not a Llama 4 model.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/34581",
+     "quote": "Tested only on an RTX 5070 Ti (SM120, CUDA 13.3); HIP and MUSA were not built. Models tested: Granite-Switch 4.1 8B Q4_K_S only."
+    },
+    "how_to_enable": {
+     "text": "No flag. Build the CUDA backend with the patch; any MUL_MAT_ID op with n_expert_used == 1 takes the fast path automatically, on both MMF and MMQ.",
+     "source_url": "https://github.com/ggml-org/llama.cpp/pull/34581",
+     "quote": "Add `case 1` to the `n_expert_used` switch in `ggml_cuda_launch_mm_ids_helper`, so single-expert `MUL_MAT_ID` uses `mm_ids_helper<1>` instead of the generic fallback."
+    },
+    "paper": null
+   },
+   "confidence": "high",
+   "reverted_by": null
+  }
+ ],
+ "others": [
+  {
+   "pr_key": "sgl-project-sglang-57401",
+   "repo": "sgl-project/sglang",
+   "number": 57401,
+   "title": "[Fix] deps: Replace orjson with meteorjson to avoid its unpatched RCE",
+   "url": "https://github.com/sgl-project/sglang/pull/57401",
+   "one_liner": "Replaced vulnerable orjson with meteorjson to fix RCE and forged parsing vulnerabilities.",
+   "total": 4.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-52197",
+   "repo": "sgl-project/sglang",
+   "number": 52197,
+   "title": "[Fix] pp: Send async host messages with RecordFunctions off so a profiler stop has nothing to wait (AsyncPP 2/9)",
+   "url": "https://github.com/sgl-project/sglang/pull/52197",
+   "one_liner": "Disables profiler RecordFunctions on async gloo sends to stop heap corruption when a profiler stops with pending PP sync sends.",
+   "total": 4.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-73765",
+   "repo": "vllm-project/vllm",
+   "number": 73765,
+   "title": "[Bugfix][SleepMode] Isolate post-load runtime state from 'weights' memory pool",
+   "url": "https://github.com/vllm-project/vllm/pull/73765",
+   "one_liner": "Fix sleep mode corrupting runtime state by separating runtime allocations from weights memory pool.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57398",
+   "repo": "sgl-project/sglang",
+   "number": 57398,
+   "title": "[Fix] diffusion-residency: Cast layerwise components to their declared use dtype",
+   "url": "https://github.com/sgl-project/sglang/pull/57398",
+   "one_liner": "Fix layerwise-offloaded VAE decoding in Wan2.1 T2V to use bf16, fixing output mismatch and speeding decode for smaller GPUs.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57334",
+   "repo": "sgl-project/sglang",
+   "number": 57334,
+   "title": "[Fix] multimodal: Release a deferred CUDA IPC feature on data-parallel encoder ranks that do not encode it",
+   "url": "https://github.com/sgl-project/sglang/pull/57334",
+   "one_liner": "Pins deferred multimodal features to encoding rank, releasing CUDA IPC leases early and preventing pool exhaustion.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23850",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23850,
+   "title": "[https://nvbugs/7216063][fix] Suppress trtllm-gen FMHA GenLog info stdout on precompiled cubin paths",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23850",
+   "one_liner": "Suppresses precompiled FMHA autotuner stdout logs, fixing a regression that bloated logs and slowed inference.",
+   "total": 3.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55301",
+   "repo": "sgl-project/sglang",
+   "number": 55301,
+   "title": "[Feat] mem_cache: Size post-capture KV headroom from a measured worst-shape replay (1/6)",
+   "url": "https://github.com/sgl-project/sglang/pull/55301",
+   "one_liner": "Adds measured post-capture KV headroom and a single gate decision to improve memory efficiency.",
+   "total": 3.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-51055",
+   "repo": "sgl-project/sglang",
+   "number": 51055,
+   "title": "[Perf] graph: stage graph inputs through a copy plan cached per destination",
+   "url": "https://github.com/sgl-project/sglang/pull/51055",
+   "one_liner": "Cached copy plans cut CUDA graph input staging host time by 40-70%.",
+   "total": 3.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-72527",
+   "repo": "vllm-project/vllm",
+   "number": 72527,
+   "title": "[Bugfix][ROCm][Qwen4Exp] Pin the offloaded PLE table at its exact size on ROCm",
+   "url": "https://github.com/vllm-project/vllm/pull/72527",
+   "one_liner": "Fix ROCm OOM by registering offloaded Qwen4 PLE table at exact size.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-72380",
+   "repo": "vllm-project/vllm",
+   "number": 72380,
+   "title": "[Bugfix][Multimodal] Pass layer prefixes to Molmo2 text model and lm_head",
+   "url": "https://github.com/vllm-project/vllm/pull/72380",
+   "one_liner": "Fixed missing layer prefixes in Molmo2 text model, ensuring quantization ignore rules now take effect.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-57689",
+   "repo": "sgl-project/sglang",
+   "number": 57689,
+   "title": "[Fix] server-args: Preserve eager prefill headroom with DP attention",
+   "url": "https://github.com/sgl-project/sglang/pull/57689",
+   "one_liner": "Fix eager prefill memory reserve to aggregate chunk size across attention DP ranks, preventing OOM.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-57586",
+   "repo": "sgl-project/sglang",
+   "number": 57586,
+   "title": "[Fix] diffusion: Gate the Ulysses copy-engine transport on a delivered peer write",
+   "url": "https://github.com/sgl-project/sglang/pull/57586",
+   "one_liner": "Fix hangs on multi-GPU Ulysses diffusion by probing peer writes before using copy-engine transport.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-57045",
+   "repo": "sgl-project/sglang",
+   "number": 57045,
+   "title": "[Fix] kvcache: Skip reserved slot 0 writes in fused_fp8_qkv_kv_cache",
+   "url": "https://github.com/sgl-project/sglang/pull/57045",
+   "one_liner": "Fix NaN propagation by skipping reserved slot 0 writes in fused_fp8_qkv_kv_cache under CUDA graph padding.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-56165",
+   "repo": "sgl-project/sglang",
+   "number": 56165,
+   "title": "[Fix] VLM: Keep Kimi-K2.5/K3 image preprocessing on the GPU on ROCm",
+   "url": "https://github.com/sgl-project/sglang/pull/56165",
+   "one_liner": "Restores fast GPU image preprocessing on ROCm and fixes RGBA alpha blending for Kimi-K2.5/K3.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-55712",
+   "repo": "sgl-project/sglang",
+   "number": 55712,
+   "title": "[Fix] quant: Serve the DSpark draft's MXFP4 experts of NVFP4 DeepSeek-V4.1 on SM90 and SM120",
+   "url": "https://github.com/sgl-project/sglang/pull/55712",
+   "one_liner": "Fixes DeepSeek-V4.1 NVFP4 draft MXFP4 experts failing to start on SM90/SM120 by routing to CUTLASS or Marlin kernels.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-52890",
+   "repo": "sgl-project/sglang",
+   "number": 52890,
+   "title": "[Fix] hicache: Drain cache-mode PP storage queues only up to what every stage has received",
+   "url": "https://github.com/sgl-project/sglang/pull/52890",
+   "one_liner": "Fixes deadlock in hierarchical cache with PP>1 by draining storage control queues only up to what all stages have received.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-52741",
+   "repo": "sgl-project/sglang",
+   "number": 52741,
+   "title": "[Fix] disaggregation: Stage a PP prefill's KV by position when the peers report no layer ids",
+   "url": "https://github.com/sgl-project/sglang/pull/52741",
+   "one_liner": "Mooncake staging KV transfer now pairs PP layers by position when layer ids are missing, fixing 502s.",
+   "total": 3.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-56928",
+   "repo": "vllm-project/vllm",
+   "number": 56928,
+   "title": "[Bugfix][KV Offload] Derive the namespace cache dtype from the KV cache specs",
+   "url": "https://github.com/vllm-project/vllm/pull/56928",
+   "one_liner": "Fix KV offloading namespace dtype derivation for MLA+fp8 when using mp executor, restoring cache hits.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-56903",
+   "repo": "sgl-project/sglang",
+   "number": 56903,
+   "title": "[Refactor] logits: Introduce unified LogitsLayout contract",
+   "url": "https://github.com/sgl-project/sglang/pull/56903",
+   "one_liner": "Refactored logits processing with unified LogitsLayout contract, fixing padded-vocab masking and softcap normalization.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-56818",
+   "repo": "sgl-project/sglang",
+   "number": 56818,
+   "title": "[Perf] attention: Use constant split-loop bounds in Triton grouped decode when the loop runs once",
+   "url": "https://github.com/sgl-project/sglang/pull/56818",
+   "one_liner": "Restore constant loop bounds in Triton grouped decode to recover kernel speed and serving throughput.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-54989",
+   "repo": "sgl-project/sglang",
+   "number": 54989,
+   "title": "[Fix] mamba: Preserve prompt-tail checkpoints after prefix forks",
+   "url": "https://github.com/sgl-project/sglang/pull/54989",
+   "one_liner": "Fix Mamba prefix-fork cache checkpoint loss to avoid recomputation and speed up subsequent requests.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-51056",
+   "repo": "sgl-project/sglang",
+   "number": 51056,
+   "title": "[Perf] forward: build a text-only extend batch's mrope rows on the device",
+   "url": "https://github.com/sgl-project/sglang/pull/51056",
+   "one_liner": "Builds text-only extend batch mrope positions on device, cutting host time from ms to µs for Qwen-VL.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-9599",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 9599,
+   "title": "Unify CP layout APIs and module boundaries on the canonical backend",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/9599",
+   "one_liner": "Unified context-parallel layout APIs and defaults across Megatron-LM, affecting CP correctness for many models.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-209360",
+   "repo": "pytorch/pytorch",
+   "number": 209360,
+   "title": "[dynamo] Record a traced source for every read served from the side effects table",
+   "url": "https://github.com/pytorch/pytorch/pull/209360",
+   "one_liner": "Dynamo now records traced sources for reads served from side effects table, preventing stale subgraph reuse.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-208537",
+   "repo": "pytorch/pytorch",
+   "number": 208537,
+   "title": "[inductor] dual_index_dtype_kernels: allocate what only the int64 version uses in its branch",
+   "url": "https://github.com/pytorch/pytorch/pull/208537",
+   "one_liner": "Fix memory planning for int32 kernel variant, restoring 11-16% performance with dual_index_dtype_kernels.",
+   "total": 3.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-73862",
+   "repo": "vllm-project/vllm",
+   "number": 73862,
+   "title": "[Bugfix][KV Offload] Don't leave the manager locked after a deferred async load",
+   "url": "https://github.com/vllm-project/vllm/pull/73862",
+   "one_liner": "Fix offloading manager lock leak on deferred async loads, preventing stalls and false errors.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-73777",
+   "repo": "vllm-project/vllm",
+   "number": 73777,
+   "title": "[Bugfix][KV Offload] Size a drain's partial store by the chunks it may evict",
+   "url": "https://github.com/vllm-project/vllm/pull/73777",
+   "one_liner": "Fixed CPU KV offload drain sizing to store partial chunks it can fit, improving cache reuse.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-73381",
+   "repo": "vllm-project/vllm",
+   "number": 73381,
+   "title": "[CI][CPU] Avoid deferred PP sampled-token broadcast deadlocks",
+   "url": "https://github.com/vllm-project/vllm/pull/73381",
+   "one_liner": "Fix CPU pipeline-parallel deadlock by receiving sampled tokens before sending next activations.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-57585",
+   "repo": "sgl-project/sglang",
+   "number": 57585,
+   "title": "[Refactor] mem_cache: Declare fused-draft layers as draft parts",
+   "url": "https://github.com/sgl-project/sglang/pull/57585",
+   "one_liner": "Refactor fused-draft KV placement to use declared parts and decline mxfp8 fused drafts to avoid wrong dtype handling.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-57182",
+   "repo": "sgl-project/sglang",
+   "number": 57182,
+   "title": "[Refactor] kvcache: Keep linear-attention verify scratch in request entries",
+   "url": "https://github.com/sgl-project/sglang/pull/57182",
+   "one_liner": "Moves linear-attention verify scratch into request entries and fixes arena/copy limits under unified memory.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-54703",
+   "repo": "sgl-project/sglang",
+   "number": 54703,
+   "title": "[Fix] quantization: Skip FP8 requantization for identical scales",
+   "url": "https://github.com/sgl-project/sglang/pull/54703",
+   "one_liner": "Skip FP8 requantization when scales are identical to prevent FP16 underflow in weight loading.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-51051",
+   "repo": "sgl-project/sglang",
+   "number": 51051,
+   "title": "[Perf] spec: sample the EAGLE verify tree over multiple CTAs",
+   "url": "https://github.com/sgl-project/sglang/pull/51051",
+   "one_liner": "Adds a multi-CTA kernel for EAGLE verify sampling on SM 10.x GPUs, speeding up large-vocab cases without changing outputs.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-50953",
+   "repo": "sgl-project/sglang",
+   "number": 50953,
+   "title": "[Perf] disagg: Build PD DCP Mooncake descriptors from NumPy runs",
+   "url": "https://github.com/sgl-project/sglang/pull/50953",
+   "one_liner": "Replaces Python list grouping with NumPy runs for Mooncake DCP descriptors, cutting CPU time up to 5x.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "deepspeedai-deepspeed-9282",
+   "repo": "deepspeedai/DeepSpeed",
+   "number": 9282,
+   "title": "Register segKI weight-cache refresh callbacks on the owning modules",
+   "url": "https://github.com/deepspeedai/DeepSpeed/pull/9282",
+   "one_liner": "Fix stale derived weight caches in DeepSpeed segment KI by registering refresh on owning modules.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-209358",
+   "repo": "pytorch/pytorch",
+   "number": 209358,
+   "title": "[dynamo] Derive whether a set mutation replay must clear the set",
+   "url": "https://github.com/pytorch/pytorch/pull/209358",
+   "one_liner": "Fix set mutation replay in torch.compile to clear when elements removed and skip when unchanged.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23752",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23752,
+   "title": "[https://nvbugs/7231770][fix] Ensure active CUDA context before CuTe DSL HardwareInfo occupancy queries",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23752",
+   "one_liner": "Fix CUDA context initialization in occupancy queries to prevent invalid-context errors on fresh threads.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23750",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23750,
+   "title": "[None][feat] separate K/V length, grouped K/V heads, and cross-attention routing for DeCo-Attention",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23750",
+   "one_liner": "Adds grouped KV heads and separate K/V lengths to DeCo-Attention, enabling cross-attention for Cosmos3.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23657",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23657,
+   "title": "[TRTLLM-18455][feat] Support prompt_embeds with generation_first disaggregated serving",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23657",
+   "one_liner": "Adds prompt_embeds support for generation-first disaggregated serving and hardens auxiliary transfer token checks.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34597",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34597,
+   "title": "CUDA: FA mask scan reads a mask shared by every sequence",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34597",
+   "one_liner": "Fix CUDA flash attention to index shared mask correctly, preventing out-of-bounds reads.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34190",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34190,
+   "title": "sycl : build the ESIMD grouped GEMM per dpas width in its own device image",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34190",
+   "one_liner": "Fix SYCL JIT crash by splitting ESIMD grouped GEMM kernels per dpas width into separate device images.",
+   "total": 2.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-68970",
+   "repo": "vllm-project/vllm",
+   "number": 68970,
+   "title": "[Bugfix][Model] Skip unbuilt indexer weights in DeepseekV32Model loaders",
+   "url": "https://github.com/vllm-project/vllm/pull/68970",
+   "one_liner": "Fixes KeyError when loading DeepSeek V3.2 with index_topk_freq > 1 by skipping unbuilt indexer weights.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-68771",
+   "repo": "vllm-project/vllm",
+   "number": 68771,
+   "title": "[HiSparse] Add hisparse_config.auto_total_host_mem_gib to configure HiSparse with indexer offloading",
+   "url": "https://github.com/vllm-project/vllm/pull/68771",
+   "one_liner": "Adds auto_total_host_mem_gib to HiSparse to offload indexer cache and preserve prefix hits.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57559",
+   "repo": "sgl-project/sglang",
+   "number": 57559,
+   "title": "[Fix] diffusion: Release both experts when Cache-DiT is disabled on a dual-transformer model",
+   "url": "https://github.com/sgl-project/sglang/pull/57559",
+   "one_liner": "Fix Cache-DiT disable to release both experts on dual-transformer diffusion models.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57502",
+   "repo": "sgl-project/sglang",
+   "number": 57502,
+   "title": "[Fix] tokenizer: Ensure handle loop starts before routed pause/continue control requests",
+   "url": "https://github.com/sgl-project/sglang/pull/57502",
+   "one_liner": "Fix hang in tokenizer manager when pause/continue requests arrive before background loop starts.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57408",
+   "repo": "sgl-project/sglang",
+   "number": 57408,
+   "title": "[Fix] cuda_graph: Keep each breakable-graph output leaf on its own rows",
+   "url": "https://github.com/sgl-project/sglang/pull/57408",
+   "one_liner": "Fix breakable CUDA graph backend to keep each output leaf on its own row count.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-56874",
+   "repo": "sgl-project/sglang",
+   "number": 56874,
+   "title": "[Feat] mistral-large-4: Model fast paths, tiled SSMax, KV-sharing PP stages and mixed NVFP4/FP8 experts",
+   "url": "https://github.com/sgl-project/sglang/pull/56874",
+   "one_liner": "Adds Mistral Large 4 fast paths: tiled SSMax, KV-sharing PP stages, mixed NVFP4/FP8 experts.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-51062",
+   "repo": "sgl-project/sglang",
+   "number": 51062,
+   "title": "[Perf] hicache: run the per-layer HiCache KV load on a configurable CTA quota",
+   "url": "https://github.com/sgl-project/sglang/pull/51062",
+   "one_liner": "Adds configurable CTA quota for HiCache KV load to speed up cache recovery.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-51054",
+   "repo": "sgl-project/sglang",
+   "number": 51054,
+   "title": "[Perf] spec: compute the compact verify support's top-p bound in two split-row launches",
+   "url": "https://github.com/sgl-project/sglang/pull/51054",
+   "one_liner": "Adds an opt-in split-row kernel for top-p bound in speculative decoding, speeding up compact verify.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-49283",
+   "repo": "sgl-project/sglang",
+   "number": 49283,
+   "title": "[Perf] [AMD] deepseek-v4.1: Run the closed mHC seams through Mega-mHC in prefill",
+   "url": "https://github.com/sgl-project/sglang/pull/49283",
+   "one_liner": "Sends three DeepSeek-V4.1 mHC closed seams through the fast Mega-mHC kernel on AMD prefill.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10513",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10513,
+   "title": "cp: [security] parse MMMU eval options with ast.literal_eval (core_r0.21",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10513",
+   "one_liner": "Replaced unsafe eval with ast.literal_eval in MMMU evaluation option parsing to prevent code injection.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34578",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34578,
+   "title": "mtmd : return error instead of abort on short audio and invalid preproc tiles",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34578",
+   "one_liner": "Fixes SIGABRT on short audio and invalid preprocessing tile counts by validating inputs in mtmd.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34535",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34535,
+   "title": "opencl: check weight widths in fused norm and rms_norm",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34535",
+   "one_liner": "OpenCL norm fusion now refuses non-F32 types to avoid float4 misreads.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34518",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34518,
+   "title": "opencl: only fuse q4_K mv with GLU ops allowed by the kernel",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34518",
+   "one_liner": "Fix q4_K GEMV GLU fusion to correctly handle SWIGLU_CLAMP, preventing silent wrong outputs.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34509",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34509,
+   "title": "opencl: perf optimization, reuse the xmem GEMM scratch across calls",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34509",
+   "one_liner": "OpenCL Adreno GEMM now reuses scratch buffers across calls, giving up to 15.6% prefill speedup.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-31638",
+   "repo": "ggml-org/llama.cpp",
+   "number": 31638,
+   "title": "server : fix Responses tool call completion (#30773)",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/31638",
+   "one_liner": "Fix /v1/responses to report incomplete on limit stops and emit function_call_arguments.done before output_item.done.",
+   "total": 2.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-69488",
+   "repo": "vllm-project/vllm",
+   "number": 69488,
+   "title": "[Feature] Batch invariance for the Qwen GatedDeltaNet (GDN_ATTN) layers",
+   "url": "https://github.com/vllm-project/vllm/pull/69488",
+   "one_liner": "Adds batch-invariant execution for Qwen GDN layers under VLLM_BATCH_INVARIANT=1, with chunk alignment and kernel pinning.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-57451",
+   "repo": "sgl-project/sglang",
+   "number": 57451,
+   "title": "[Feat] [AMD] profiler: Support rocprofv3 --selected-regions via roctxProfilerResume/Pause",
+   "url": "https://github.com/sgl-project/sglang/pull/57451",
+   "one_liner": "Adds rocprofv3 selected-region profiling support to SGLang for AMD GPUs.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-55304",
+   "repo": "sgl-project/sglang",
+   "number": 55304,
+   "title": "[Feat] cuda_graph: Capture MLA prefill graphs up to chunked_prefill_size under post-capture KV sizing (3/6)",
+   "url": "https://github.com/sgl-project/sglang/pull/55304",
+   "one_liner": "Raises MLA prefill CUDA graph max batch to chunked_prefill_size under post-capture KV sizing, increasing KV cache utilization.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "lmcache-lmcache-7412",
+   "repo": "LMCache/LMCache",
+   "number": 7412,
+   "title": "[SGLang] Batch load and store readiness checks into one reduction",
+   "url": "https://github.com/LMCache/LMCache/pull/7412",
+   "one_liner": "Batches load and store readiness checks into one reduction per poll for SGLang integration, cutting sync overhead.",
+   "total": 2.3
+  },
+  {
+   "pr_key": "vllm-project-vllm-73919",
+   "repo": "vllm-project/vllm",
+   "number": 73919,
+   "title": "[Bugfix][EC] Fix KeyError when a filesystem read lands after an encoder cache reset",
+   "url": "https://github.com/vllm-project/vllm/pull/73919",
+   "one_liner": "Fix crash when encoder cache reset races with in-flight filesystem read in EC tiering.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-71778",
+   "repo": "vllm-project/vllm",
+   "number": 71778,
+   "title": "[ROCm][Muse Spark] Monokernel: compile launchers once, fail-stop on peer timeouts, lower HM / HA fixed costs",
+   "url": "https://github.com/vllm-project/vllm/pull/71778",
+   "one_liner": "Fixes Muse Spark ROCm monokernel startup timeouts and cuts decode latency by 0.3-0.6ms.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-71308",
+   "repo": "vllm-project/vllm",
+   "number": 71308,
+   "title": "[KV offload] Don't time CPU offload transfers under Confidential Computing",
+   "url": "https://github.com/vllm-project/vllm/pull/71308",
+   "one_liner": "Fix CPU KV offload failing under Confidential Computing by not timing transfers and isolating timing errors.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "sgl-project-sglang-56148",
+   "repo": "sgl-project/sglang",
+   "number": 56148,
+   "title": "[Perf] torch_symm_mem: Per-device all-reduce cutoff and size-based kernel choice",
+   "url": "https://github.com/sgl-project/sglang/pull/56148",
+   "one_liner": "Adds per-device size cutoffs to select fastest all-reduce kernel on GB300, speeding prefill up to 27%.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23846",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23846,
+   "title": "[None][perf] VisualGen: start ffmpeg first and feed it frames group by group",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23846",
+   "one_liner": "Pipelines ffmpeg frame encoding with GPU downloads, halving save time for video generation.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34312",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34312,
+   "title": "opencl : drop the unused Adreno weight-transpose buffers",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34312",
+   "one_liner": "Remove unused Adreno weight-transpose buffers, freeing 334 MiB GPU memory.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "kvcache-ai-mooncake-6127",
+   "repo": "kvcache-ai/Mooncake",
+   "number": 6127,
+   "title": "[Bugfix][Store] Fail closed when standby OpLog range skips past durable prefix",
+   "url": "https://github.com/kvcache-ai/Mooncake/pull/6127",
+   "one_liner": "Standby OpLog reader now fails closed on missing batches instead of returning OK.",
+   "total": 2.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-73351",
+   "repo": "vllm-project/vllm",
+   "number": 73351,
+   "title": "[Bugfix][KV Offload] Release prior pending commit when lookup returns zero hits",
+   "url": "https://github.com/vllm-project/vllm/pull/73351",
+   "one_liner": "Fix KV offload scheduler to release pending commit when zero tokens matched, preventing pinned chunk leaks.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-57558",
+   "repo": "sgl-project/sglang",
+   "number": 57558,
+   "title": "[Fix] diffusion: Keep permanent layerwise layers on the device when parking",
+   "url": "https://github.com/sgl-project/sglang/pull/57558",
+   "one_liner": "Keep permanent layerwise diffusion layers on device, avoiding host transfers per request.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-57176",
+   "repo": "sgl-project/sglang",
+   "number": 57176,
+   "title": "[Fix] diffusion: Stop the head-group pipeline's output waits from holding an SM while later groups attend",
+   "url": "https://github.com/sgl-project/sglang/pull/57176",
+   "one_liner": "Moved diffusion pipeline output waits back to stream memops to recover a 2% slowdown on MiniMax-H3 Ulysses 4.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-56413",
+   "repo": "sgl-project/sglang",
+   "number": 56413,
+   "title": "[Fix] deepseek-v4.1: Bind the mHC Sinkhorn residual for torch.compile",
+   "url": "https://github.com/sgl-project/sglang/pull/56413",
+   "one_liner": "Fix torch.compile crash in DeepSeek V4.1 mHC Sinkhorn kernel by binding residual argument explicitly.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-55921",
+   "repo": "sgl-project/sglang",
+   "number": 55921,
+   "title": "[Feat] pd: Speak a versioned control-plane wire format on Mori",
+   "url": "https://github.com/sgl-project/sglang/pull/55921",
+   "one_liner": "Adds versioned control-plane wire format for Mori disaggregation, improving compatibility and fixing edge-case bugs.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-54178",
+   "repo": "sgl-project/sglang",
+   "number": 54178,
+   "title": "[Feat] [AMD] dsa: Add MXFP4 latent KV encoder and Triton sparse MLA readers",
+   "url": "https://github.com/sgl-project/sglang/pull/54178",
+   "one_liner": "Adds MXFP4 latent KV quantization for AMD MI355X, cutting memory 39% with Triton kernels.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-52625",
+   "repo": "sgl-project/sglang",
+   "number": 52625,
+   "title": "[Perf] [NVIDIA] nemotron_decision: Speed up packed reads on Blackwell",
+   "url": "https://github.com/sgl-project/sglang/pull/52625",
+   "one_liner": "Packed Nemotron Decision attention now uses FA4 on Blackwell for faster BF16/FP8/NVFP4 reads.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-51604",
+   "repo": "sgl-project/sglang",
+   "number": 51604,
+   "title": "[Perf] dspark: Split the eager verify accept over a TP2 group, keep verify logits as vocab shards",
+   "url": "https://github.com/sgl-project/sglang/pull/51604",
+   "one_liner": "Split DSpark verify accept across TP2 ranks and defer logits layout for faster decoding.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-208166",
+   "repo": "pytorch/pytorch",
+   "number": 208166,
+   "title": "[dynamo] Check every except tuple entry before matching",
+   "url": "https://github.com/pytorch/pytorch/pull/208166",
+   "one_liner": "Fix Dynamo to validate entire except tuple before matching, matching CPython.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "lmcache-lmcache-7411",
+   "repo": "LMCache/LMCache",
+   "number": 7411,
+   "title": "[SGLang] Support packed token prefixes in the MP connector",
+   "url": "https://github.com/LMCache/LMCache/pull/7411",
+   "one_liner": "Adds packed token prefix support to LMCache-SGLang connector to avoid copies.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "lmcache-lmcache-7386",
+   "repo": "LMCache/LMCache",
+   "number": 7386,
+   "title": "[Perf][MP] Check a request's key identity once per batch",
+   "url": "https://github.com/LMCache/LMCache/pull/7386",
+   "one_liner": "Reduce per-chunk key build overhead by checking request identity once per batch.",
+   "total": 2.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-56573",
+   "repo": "sgl-project/sglang",
+   "number": 56573,
+   "title": "[Perf] [NVIDIA] moe: Add H20 Triton 3.8.0 MoE configs for Qwen4-35B-A3B (FP8 TP1/2/4, BF16 TP2/4)",
+   "url": "https://github.com/sgl-project/sglang/pull/56573",
+   "one_liner": "Adds tuned Triton MoE configs for Qwen4-35B-A3B on NVIDIA H20, fixing two TMA code paths.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-55145",
+   "repo": "sgl-project/sglang",
+   "number": 55145,
+   "title": "[Fix] Diffusion: Keep auto residency consistent on cold Hub caches",
+   "url": "https://github.com/sgl-project/sglang/pull/55145",
+   "one_liner": "Fix diffusion model placement and MiniMax-H3 sizing on cold Hub caches.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-54663",
+   "repo": "sgl-project/sglang",
+   "number": 54663,
+   "title": "[Perf] kimi-k3: Add --shared-experts-dwdp-size for shared-expert DWDP on pure-TP prefill",
+   "url": "https://github.com/sgl-project/sglang/pull/54663",
+   "one_liner": "Adds --shared-experts-dwdp-size to shard shared experts on pure-TP prefill for Kimi-K3, reducing memory and collectives.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-51059",
+   "repo": "sgl-project/sglang",
+   "number": 51059,
+   "title": "[Perf] hicache: back Mamba side-state rows up with a stream-ordered copy",
+   "url": "https://github.com/sgl-project/sglang/pull/51059",
+   "one_liner": "Back Mamba side-state transfers with stream-ordered copies to avoid blocking host waits.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-51058",
+   "repo": "sgl-project/sglang",
+   "number": 51058,
+   "title": "[Perf] hicache: fetch a host-only Mamba state beside its anchor's in-flight load",
+   "url": "https://github.com/sgl-project/sglang/pull/51058",
+   "one_liner": "State-only Mamba loads now piggyback on an in-flight anchor load, cutting TTFT for parallel requests.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-51053",
+   "repo": "sgl-project/sglang",
+   "number": 51053,
+   "title": "[Perf] spec: add a tiled GDN ReplaySSM compact commit",
+   "url": "https://github.com/sgl-project/sglang/pull/51053",
+   "one_liner": "Adds a tiled GDN ReplaySSM compact commit kernel, speeding up spec decode state commit on SM10.x (up to 47%) with bit-exact results.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-21265",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 21265,
+   "title": "[None][perf] Kimi K3: start shared expert at MoE A2A dispatch for small batches",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/21265",
+   "one_liner": "Starts Kimi K3 shared expert during MoE dispatch window for small batches, improving step time.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34476",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34476,
+   "title": "vulkan: add bfloat16 support for conv_2d_dw",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34476",
+   "one_liner": "Adds BF16 support for Vulkan depthwise 2D conv, avoiding CPU fallback for BF16 vision towers.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34376",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34376,
+   "title": "ui : route chat service requests through serverUrl()",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34376",
+   "one_liner": "Route chat service API calls through serverUrl() so they hit the configured server instead of the app origin.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-31313",
+   "repo": "ggml-org/llama.cpp",
+   "number": 31313,
+   "title": "SYCL: lightning indexer VEC and XMX optimization",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/31313",
+   "one_liner": "Adds vector and XMX kernels for Lightning Indexer on SYCL, speeding up attention on Intel GPUs.",
+   "total": 1.7
+  },
+  {
+   "pr_key": "sgl-project-sglang-46632",
+   "repo": "sgl-project/sglang",
+   "number": 46632,
+   "title": "[Perf] [NVIDIA] qwen3.8: Fuse MoE finalize with the shared-expert gate",
+   "url": "https://github.com/sgl-project/sglang/pull/46632",
+   "one_liner": "Fused MoE finalize with shared-expert gate in Qwen3.8 for ~1-3% decode speedup.",
+   "total": 1.6
+  },
+  {
+   "pr_key": "vllm-project-vllm-73213",
+   "repo": "vllm-project/vllm",
+   "number": 73213,
+   "title": "[Bugfix][KV Offload] Match HiSparse's KV layout for non-MLA models in OffloadingConnector",
+   "url": "https://github.com/vllm-project/vllm/pull/73213",
+   "one_liner": "Fixes startup failure when HiSparse and CPU offload are combined on non-MLA models by matching KV layout.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-71301",
+   "repo": "vllm-project/vllm",
+   "number": 71301,
+   "title": "[Perf][KV Offload] Take store copies off the host critical path",
+   "url": "https://github.com/vllm-project/vllm/pull/71301",
+   "one_liner": "Move KV store flush wait from host to compute stream, freeing host to schedule next step.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57549",
+   "repo": "sgl-project/sglang",
+   "number": 57549,
+   "title": "[Fix] simulator: Install transport hooks before init-pipe schedulers import Scheduler",
+   "url": "https://github.com/sgl-project/sglang/pull/57549",
+   "one_liner": "Fixes simulator scheduler bootstrap hook ordering to avoid real Mooncake init crash.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57484",
+   "repo": "sgl-project/sglang",
+   "number": 57484,
+   "title": "[Fix] [NPU] deterministic: Align flash attention import with renamed operator package",
+   "url": "https://github.com/sgl-project/sglang/pull/57484",
+   "one_liner": "Fixed NPU flash attention import to use renamed package flash_attn_npu_3.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-57139",
+   "repo": "sgl-project/sglang",
+   "number": 57139,
+   "title": "[Fix] diffusion: Enforce local media paths and action image budgets",
+   "url": "https://github.com/sgl-project/sglang/pull/57139",
+   "one_liner": "Enforces local media paths and action image budgets in diffusion serving, fixing policy and accounting gaps.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-56354",
+   "repo": "sgl-project/sglang",
+   "number": 56354,
+   "title": "[Perf] [NVIDIA] minimax_m3: Route and stage the NVFP4 MegaMoE inputs in one launch",
+   "url": "https://github.com/sgl-project/sglang/pull/56354",
+   "one_liner": "Fuses top-k routing and NVFP4 staging into one kernel for MiniMax-M3 MegaMoE, saving ~2.5us per layer.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-55560",
+   "repo": "sgl-project/sglang",
+   "number": 55560,
+   "title": "[Fix] [NPU] Mooncake: Set the Ascend device in the Mooncake initialization thread",
+   "url": "https://github.com/sgl-project/sglang/pull/55560",
+   "one_liner": "Set Ascend device in Mooncake init thread to fix NPU initialization failures.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "sgl-project-sglang-49824",
+   "repo": "sgl-project/sglang",
+   "number": 49824,
+   "title": "[Fix] realtime: Preserve omitted transcription settings in partial updates",
+   "url": "https://github.com/sgl-project/sglang/pull/49824",
+   "one_liner": "Fixed realtime transcription session.update clearing omitted language/model settings; now preserves them.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "nvidia-megatron-lm-10501",
+   "repo": "NVIDIA/Megatron-LM",
+   "number": 10501,
+   "title": "cp: bump cuDNN frontend to 1.35.0 and handle GDN head dimensions (core_r",
+   "url": "https://github.com/NVIDIA/Megatron-LM/pull/10501",
+   "one_liner": "Backport cuDNN frontend bump and head-dimension guard for GDN with TE.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-32510",
+   "repo": "ggml-org/llama.cpp",
+   "number": 32510,
+   "title": "opencl: add A7 DP4A bin kernels for Q4_0, Q4_K, Q5_K, Q6_K and Q8_0",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/32510",
+   "one_liner": "Adds optimized A7 DP4A GEMM kernels for quantized models in OpenCL.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-29286",
+   "repo": "ggml-org/llama.cpp",
+   "number": 29286,
+   "title": "llama: sanity check for dflash n_embd_inp_enc and qwen4 ple_n_heads",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/29286",
+   "one_liner": "Adds sanity checks for dflash and qwen4exp model dimensions to prevent crashes or wrong outputs.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "lmcache-lmcache-5752",
+   "repo": "LMCache/LMCache",
+   "number": 5752,
+   "title": "Enable xpu object group transfer",
+   "url": "https://github.com/LMCache/LMCache/pull/5752",
+   "one_liner": "Enables object group transfer on Intel XPU by adding SYCL kernels and transfer plans.",
+   "total": 1.4
+  },
+  {
+   "pr_key": "vllm-project-vllm-71548",
+   "repo": "vllm-project/vllm",
+   "number": 71548,
+   "title": "[Bugfix][EC] Fall back when a remote encoding exceeds the CPU region",
+   "url": "https://github.com/vllm-project/vllm/pull/71548",
+   "one_liner": "Fix CPU embedding cache retry loop when oversized remote encodings can never fit shared region.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-57490",
+   "repo": "sgl-project/sglang",
+   "number": 57490,
+   "title": "[Feat] radix-tree: Build an rlib so other crates can link the tree core",
+   "url": "https://github.com/sgl-project/sglang/pull/57490",
+   "one_liner": "Adds an rlib target to sglang-radix-tree so other Rust crates can link its core.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-57384",
+   "repo": "sgl-project/sglang",
+   "number": 57384,
+   "title": "[Fix] ci: Keep the diffusion cache on the shared model-cache mount",
+   "url": "https://github.com/sgl-project/sglang/pull/57384",
+   "one_liner": "Moved diffusion cache to shared mount and lock in cache root to prevent CI disk full and races.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-208118",
+   "repo": "pytorch/pytorch",
+   "number": 208118,
+   "title": "[dynamo] Match CPython's errors for bad calls to hasattr, staticmethod, classmethod and itertools.product",
+   "url": "https://github.com/pytorch/pytorch/pull/208118",
+   "one_liner": "Fixed Dynamo error messages for invalid hasattr, staticmethod, classmethod, and itertools.product calls to match CPython.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-22907",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 22907,
+   "title": "[None][feat] Add Cosmos3 Nano Sim Bimanual: chunked causal video generation driven by an action trajectory",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/22907",
+   "one_liner": "Adds Cosmos3 Nano Sim Bimanual video-generation simulator with chunked causal attention and action-conditioned rollout to TensorRT-LLM.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34560",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34560,
+   "title": "common : fix stringop-overflow error in chat_mark_continuation",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34560",
+   "one_liner": "Replace vector front insert with deque push_front to fix GCC 13 stringop-overflow warning in chat continuation.",
+   "total": 1.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-57493",
+   "repo": "sgl-project/sglang",
+   "number": 57493,
+   "title": "[Fix] moe: Allow hybrid EP and TP for FlashInfer CuTe DSL with standard dispatch",
+   "url": "https://github.com/sgl-project/sglang/pull/57493",
+   "one_liner": "Allow hybrid EP/TP for FlashInfer CuTe DSL MoE, fixing startup failure for divisor EP sizes.",
+   "total": 1.1
+  },
+  {
+   "pr_key": "vllm-project-vllm-73835",
+   "repo": "vllm-project/vllm",
+   "number": 73835,
+   "title": "[KV Offload] Count CPU-tier KV hint key outcomes",
+   "url": "https://github.com/vllm-project/vllm/pull/73835",
+   "one_liner": "Adds KV offload hint key metrics to count retain/invalidate outcomes.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-73369",
+   "repo": "vllm-project/vllm",
+   "number": 73369,
+   "title": "[KV Offload] Count CPU-tier KV hint action outcomes",
+   "url": "https://github.com/vllm-project/vllm/pull/73369",
+   "one_liner": "Adds outcome counters for CPU-tier KV hint actions, exposing applied, ignored, and rejected counts.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "vllm-project-vllm-73321",
+   "repo": "vllm-project/vllm",
+   "number": 73321,
+   "title": "[KV Cache] Revert #67941: refuse mixed page sizes in a multi-group layer-compact layout",
+   "url": "https://github.com/vllm-project/vllm/pull/73321",
+   "one_liner": "Revert KV cache layout validation to refuse mixed page sizes in layer-compact layouts; only affects rare configurations.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-57475",
+   "repo": "sgl-project/sglang",
+   "number": 57475,
+   "title": "[Refactor] benchmark: Pass the options objects down and remove dead paths",
+   "url": "https://github.com/sgl-project/sglang/pull/57475",
+   "one_liner": "Refactors benchmark scripts to simplify option passing and remove dead code paths.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-56899",
+   "repo": "sgl-project/sglang",
+   "number": 56899,
+   "title": "[Feat] deepseek-v4: Add compressor_ops plugin binding to low-ratio compression",
+   "url": "https://github.com/sgl-project/sglang/pull/56899",
+   "one_liner": "Adds optional plugin hook for DeepSeek-V4 low-ratio compression kernels.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-54704",
+   "repo": "sgl-project/sglang",
+   "number": 54704,
+   "title": "[Feat] diffusion/pi05: Accept RTC guidance in action requests",
+   "url": "https://github.com/sgl-project/sglang/pull/54704",
+   "one_liner": "Adds RTC guidance to Pi0.5 diffusion for smoother action transitions.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "pytorch-pytorch-208117",
+   "repo": "pytorch/pytorch",
+   "number": 208117,
+   "title": "[dynamo] Match CPython's argument binding error messages",
+   "url": "https://github.com/pytorch/pytorch/pull/208117",
+   "one_liner": "Dynamo now matches CPython's argument binding error messages.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34516",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34516,
+   "title": "hexagon: support for GGML_HEXAGON_STUB build for testing host-side of the backend on standard CPU runners",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34516",
+   "one_liner": "Adds stub build for Hexagon backend to test host code on CPU runners.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34439",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34439,
+   "title": "mtmd: add phonon tts model support",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34439",
+   "one_liner": "Adds Phonon TTS model support to mtmd conversion and generation.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20522",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20522,
+   "title": "feat(router): expose matching prompt and output hashes to classifiers",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20522",
+   "one_liner": "Routers can now expose prompt and output hashes to classifiers for continuity across turns.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "lmcache-lmcache-5750",
+   "repo": "LMCache/LMCache",
+   "number": 5750,
+   "title": "Enable xpu gds with cufile",
+   "url": "https://github.com/LMCache/LMCache/pull/5750",
+   "one_liner": "Lets cuFile GDS backend run on XPU by allowing XPU buffer registration.",
+   "total": 1.0
+  },
+  {
+   "pr_key": "sgl-project-sglang-57598",
+   "repo": "sgl-project/sglang",
+   "number": 57598,
+   "title": "[Refactor] benchmark: Print results from row tables, read /server_info through one helper, and share the stream parsing",
+   "url": "https://github.com/sgl-project/sglang/pull/57598",
+   "one_liner": "Refactored sglang benchmark scripts to share result printing, server info reading, and stream parsing with minor metric fixes.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "pytorch-pytorch-208958",
+   "repo": "pytorch/pytorch",
+   "number": 208958,
+   "title": "[inductor] dual_index_dtype_kernels: name the int32 and int64 kernels apart",
+   "url": "https://github.com/pytorch/pytorch/pull/208958",
+   "one_liner": "Inductor now distinguishes int32/int64 dual-index kernel names for debug clarity.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "ggml-org-llama.cpp-34536",
+   "repo": "ggml-org/llama.cpp",
+   "number": 34536,
+   "title": "convert: add MiniMind (jingyaogong/minimind-3) tokenizer to pre-tokenizer table",
+   "url": "https://github.com/ggml-org/llama.cpp/pull/34536",
+   "one_liner": "Adds MiniMind tokenizer to pre-tokenizer table so conversion no longer fails.",
+   "total": 0.7
+  },
+  {
+   "pr_key": "vllm-project-vllm-54240",
+   "repo": "vllm-project/vllm",
+   "number": 54240,
+   "title": "[KV Connector] Support piecewise prefix loading in MultiConnector",
+   "url": "https://github.com/vllm-project/vllm/pull/54240",
+   "one_liner": "Adds opt-in range-aware prefix loading to MultiConnector for piecewise KV reuse across connectors.",
+   "total": 0.6
+  },
+  {
+   "pr_key": "sgl-project-sglang-57640",
+   "repo": "sgl-project/sglang",
+   "number": 57640,
+   "title": "[Refactor] server-args: Deprecate --enable-shared-experts-attn-tp in favor of --shared-experts-tp-size",
+   "url": "https://github.com/sgl-project/sglang/pull/57640",
+   "one_liner": "Deprecates a bool flag in favor of a size flag for shared experts TP.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-51353",
+   "repo": "sgl-project/sglang",
+   "number": 51353,
+   "title": "[Refactor] multimodal_gen: Move Qwen-Image 2.1 onto the shared request-size alignment",
+   "url": "https://github.com/sgl-project/sglang/pull/51353",
+   "one_liner": "Refactors Qwen-Image 2.1 to use shared resolution alignment hook; no behavior change.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-209361",
+   "repo": "pytorch/pytorch",
+   "number": 209361,
+   "title": "[dynamo] Replay user-defined container contents through one template helper",
+   "url": "https://github.com/pytorch/pytorch/pull/209361",
+   "one_liner": "Refactor Dynamo replay of container subclasses to share codegen helper; no behavior change.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "pytorch-pytorch-209359",
+   "repo": "pytorch/pytorch",
+   "number": 209359,
+   "title": "[dynamo] Split guard manager construction into root and chained sources, with a table for lambda accessors",
+   "url": "https://github.com/pytorch/pytorch/pull/209359",
+   "one_liner": "Refactored Dynamo guard manager construction into root/chained sources with a lambda table.",
+   "total": 0.3
+  },
+  {
+   "pr_key": "sgl-project-sglang-54831",
+   "repo": "sgl-project/sglang",
+   "number": 54831,
+   "title": "[Doc] cookbook: Reorganize sidebar and add interactive model directory",
+   "url": "https://github.com/sgl-project/sglang/pull/54831",
+   "one_liner": "Reorganized cookbook sidebar and added interactive model directory with search and filters.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "nvidia-tensorrt-llm-23590",
+   "repo": "NVIDIA/TensorRT-LLM",
+   "number": 23590,
+   "title": "[None][test] Group MoE feature tests under features directory",
+   "url": "https://github.com/NVIDIA/TensorRT-LLM/pull/23590",
+   "one_liner": "Reorganized MoE feature tests into a features directory with CI path updates.",
+   "total": 0.0
+  },
+  {
+   "pr_key": "ai-dynamo-dynamo-20779",
+   "repo": "ai-dynamo/dynamo",
+   "number": 20779,
+   "title": "fix(compliance): [cherry-pick 1.8.0] allow LicenseRef-NvidiaProprietary in licenses.toml (#20778)",
+   "url": "https://github.com/ai-dynamo/dynamo/pull/20779",
+   "one_liner": "Allow LicenseRef-NvidiaProprietary in licenses.toml to unblock enterprise container build.",
+   "total": 0.0
+  }
+ ],
+ "noise_count": 17,
+ "failed_repos": []
+}
